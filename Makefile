@@ -26,11 +26,11 @@ ps:              ## container status
 logs:            ## follow service logs
 	docker compose logs -f --tail 100
 
-bench:           ## run the full experiment suite (~70 min) against the docker stack
-	$(PY) -m bench.run --platform docker --suite full --out $(OUT)
+bench:           ## run the full experiment suite (~1.5-2 h) against the docker stack; extra flags via ARGS=
+	$(PY) -m bench.run --platform docker --suite full --out $(OUT) $(ARGS)
 
-bench-quick:     ## shortened suite (~15 min) against the docker stack
-	$(PY) -m bench.run --platform docker --suite quick --out $(OUT)
+bench-quick:     ## shortened suite (~20-30 min) against the docker stack
+	$(PY) -m bench.run --platform docker --suite quick --out $(OUT) $(ARGS)
 
 analyze:         ## regenerate tables/figures: make analyze RUN=runs/<dir>
 	$(PY) -m bench.analyze $(RUN)

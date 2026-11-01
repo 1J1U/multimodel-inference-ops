@@ -61,6 +61,10 @@ class Platform:
     def status(self) -> dict:
         return {}
 
+    def restarts(self, service: str) -> int | None:
+        """Restart-policy restarts of ``service`` so far (None if the platform cannot tell)."""
+        return None
+
 
 class NativePlatform(Platform):
     name = "native"
@@ -97,6 +101,10 @@ class NativePlatform(Platform):
             return httpx.get(f"{self.url}/status", timeout=5).json()
         except httpx.HTTPError:
             return {}
+
+    def restarts(self, service):
+        v = self.status().get(service, {}).get("restarts")
+        return int(v) if v is not None else None
 
 
 class DockerPlatform(Platform):
@@ -150,3 +158,13 @@ class DockerPlatform(Platform):
     def status(self):
         r = self._run(["ps", "--format", "json"], check=False)
         return {"raw": r.stdout[-4000:]}
+
+    def restarts(self, service):
+        cid = self._run(["ps", "-aq", COMPOSE_NAME[service]], check=False).stdout.strip().splitlines()
+        if not cid:
+            return None
+        r = subprocess.run(["docker", "inspect", "-f", "{{.RestartCount}}", cid[0]], capture_output=True, text=True)
+        try:
+            return int(r.stdout.strip())
+        except ValueError:
+            return None

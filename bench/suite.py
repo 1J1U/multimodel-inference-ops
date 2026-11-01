@@ -145,9 +145,9 @@ def build(sweeps: dict | None = None) -> list[dict]:
     S.append(_sc("fault_vram_overcommit", "fault",
                  "vLLM restarted with gpu_memory_utilization=0.90 (default) -> image worker cannot fit", light,
                  config={**VISION_BATCHING, **GUARDS}, duration=90,
-                 pre=[["stop", "image"], ["restart_env", "llm", {"VLLM_GPU_UTIL": "0.90"}],
+                 pre=[["stop_graceful", "image"], ["restart_env", "llm", {"VLLM_GPU_UTIL": "0.90"}],
                       ["start_nowait", "image"]],
-                 post=[["stop", "image"], ["restart_env", "llm", {}], ["start", "image"]], optional=True,
+                 post=[["stop_graceful", "image"], ["restart_env", "llm", {}], ["start", "image"]], optional=True,
                  hypothesis="A default single-tenant setting breaks multi-tenancy: detect via restarts/heartbeats."))
     return S
 

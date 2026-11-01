@@ -148,7 +148,7 @@ GPU 모델은 다시 올리는 데 30~90초가 걸리기 때문에, batching·�
 | `image.max_batch` | 1 | diffusion batch |
 | `policy.interactive_first` | 0 | 4.2의 스케줄링 on/off |
 | `gw.llm_max_inflight` / `gw.vision_max_inflight` / `gw.image_max_queue` | 0(무제한) | admission control |
-| `gw.max_image_pixels`, `image.oom_guard`, `image.vae_tiling` | 0 | OOM 방어 |
+| `gw.max_image_pixels`, `image.mem_fraction`, `image.oom_guard`, `image.vae_tiling` | 0 | OOM 방어 (입력 상한, VRAM 상한, batch 분할, tiled VAE) |
 
 전체 목록은 `GET /admin/config`에서 확인할 수 있습니다.
 

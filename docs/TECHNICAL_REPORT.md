@@ -148,7 +148,7 @@ GPU 기준으로 합은 1을 넘으므로 경합이 반드시 생기는 조건�
 | H2 | 이미지 생성이 GPU를 양보하면(batch 경계 + denoising step 경계) LLM TPOT와 vision p95가 단독 실행 수준으로 돌아오고, 대가는 이미지 작업 지연이다 | `mix_opt1` vs `mix_opt2` A/B (같은 부하·seed) | 〔〕 | 〔〕 |
 | H3 | 과부하에서 in-flight 상한(admission)을 두면 받아들인 요청의 지연이 SLO 안에 머문다 (거절률과 맞바꿈) | `overload_no_admission` vs `overload_admission` (용량 1.5배) | 〔〕 | 〔〕 |
 | H4 | KV cache 예산(`gpu_memory_utilization`)이 동시 시퀀스 수의 상한을 정한다. 너무 작으면 대기열과 TTFT가 늘고, 너무 크면 다른 모델의 VRAM 여유가 없어진다 | `cfg_gmu_0.40/0.50/0.60`, 긴 프롬프트(3k/256) 부하. 최대 running/waiting, KV 사용률, VRAM 피크 비교 | 〔〕 | 〔〕 |
-| H5 | AWQ(INT4)는 VRAM을 약 10 GB 줄이고, 지연 영향은 kernel 효율에 달려 있다 | `cfg_llm_bf16` vs `cfg_llm_awq` (같은 부하) | 〔〕 | 〔〕 |
+| H5 | vLLM은 `gpu_memory_utilization`만큼 VRAM을 예약하므로, 같은 설정에서 AWQ(INT4)로 바꿔도 **VRAM은 줄지 않고** 아낀 weight 메모리(약 10 GB)가 KV cache로 간다. VRAM을 실제로 비우려면 예산을 함께 낮춰야 한다 | `cfg_llm_bf16` vs `cfg_llm_awq`(0.45) vs `cfg_llm_awq_lowmem`(0.25). KV 용량(토큰), 프로세스 메모리, TTFT/TPOT 비교 | 〔〕 | 〔〕 |
 | H6 | Vision은 단독에서도 직렬 처리 때문에 용량이 낮고, dynamic batching으로 용량이 크게 오른다 | `base_vision_unbatched_hi` vs `base_vision_batched_hi` (용량 1.5배 부하) | 〔〕 | 〔〕 |
 
 ## 9. 최적화와 결과 비교
@@ -165,7 +165,7 @@ GPU 기준으로 합은 1을 넘으므로 경합이 반드시 생기는 조건�
 추가 적용 항목:
 
 - **admission control:** 과부하 대응(§10).
-- **OOM guard:** 입력 해상도 제한, batch 분할 재시도, VAE tiling(§12).
+- **OOM 방어:** 입력 해상도 제한, image worker VRAM 상한, OOM 시 batch 분할, VAE tiling(§12).
 
 ## 10. Trade-off 분석
 
@@ -186,24 +186,28 @@ GPU 기준으로 합은 1을 넘으므로 경합이 반드시 생기는 조건�
 | 변경 | 측정 항목 | 〔결과〕 | 운영 판단 |
 |---|---|---|---|
 | `gpu_memory_utilization` 0.40 → 0.50 → 0.60 | KV 용량(토큰), 최대 running/waiting, TTFT p95, VRAM 피크 | | |
-| Qwen2.5-7B BF16 → AWQ | VRAM, TTFT/TPOT, 처리량 | | |
+| Qwen2.5-7B BF16 → AWQ (예산 0.45 유지) | KV 용량, 프로세스 메모리, TTFT/TPOT | | |
+| AWQ + 예산 0.25 | 같은 부하에서 SLO 유지 여부, 확보한 VRAM | | |
 | vLLM 기본값 0.90 (장애 시나리오) | 다른 workload 기동 여부 | | |
 
 **변경 관리 원칙.** 모델이나 설정을 바꿀 때는 같은 suite의 해당 시나리오를 다시 돌려(`--only config`) 전후를 비교한 뒤 반영합니다(§13).
 
 ## 12. 장애 대응
 
-최소 1개 요구를 넘어 4종을 재현했습니다.
+최소 1개 요구를 넘어 장애 4종(OOM은 방어 단계별 3개 시나리오)을 재현했습니다. F4는 `--with-optional`로 실행합니다.
 
 | 장애 | 재현 방법 | 탐지 | 분석 근거 | 복구 | 재발 방지 |
 |---|---|---|---|---|---|
 | **F1** 이미지 worker 강제 종료 | 부하 중 t=40s에 SIGKILL (`fault_image_worker_crash`) | heartbeat TTL 만료 → `gw_image_workers_alive=0`, alert `ImageWorkerDown` | `lease_expired` 로그, 재큐잉된 job의 `attempts`/`requeues` | restart policy로 재기동, lease 만료 job 자동 재큐잉 | lease + reaper, idempotent 결과 경로, 재시작 루프는 DLQ로 차단 |
-| **F2** CUDA OOM (guard 없음) | 2048² 요청 투입 (`fault_oom_unguarded`) | `cuda_oom` 로그, worker 재시작, `ImageCudaOOM` | 같은 job이 재시도마다 worker를 죽이는 poison job 패턴 | 3회 후 DLQ | 아래 F2' |
-| **F2'** CUDA OOM (guard 적용) | 같은 요청 (`fault_oom_guarded`) | gateway 400 거절 | | 서비스 영향 없음 | 입력 상한, OOM 시 batch 분할, VAE tiling, OOM은 재시도 안 함 |
-| **F3** LLM 서버 중단 30 s | `fault_llm_outage` | circuit open → `LLMCircuitOpen`, 503 fast-fail | 실패 응답 지연(타임아웃 vs 즉시 실패) | 서버 복귀 후 half-open probe → closed | circuit breaker, health/readiness, 다른 workload 영향 없음(격리) |
-| **F4** (선택) VRAM 과할당 | vLLM `gpu_memory_utilization=0.90` (`fault_vram_overcommit`) | image worker 기동 실패 반복, `ImageWorkerDown` | 프로세스별 GPU 메모리 | 설정 원복 | 메모리 예산표(ARCHITECTURE §4.1), 기동 전 VRAM 점검 |
+| **F2** CUDA OOM (방어 없음) | 2048² 요청 4건을 한 batch로 투입 (`fault_oom_unguarded`) | `cuda_oom` 로그, worker 재시작(`metrics_down`), `ImageCudaOOM`, DLQ | 같은 job이 재시도될 때마다 worker를 죽이는 poison job 패턴. 그동안 정상 job도 지연 | 3회 실패 후 DLQ, 이후 정상화 | 아래 F2'/F2'' |
+| **F2'** 같은 요청, 1차 방어 | 입력 검증 (`fault_oom_guarded`) | gateway 400 | | 서비스 영향 없음 | 해상도 상한(1024²) |
+| **F2''** 같은 요청, 2차 방어 | 검증을 통과했다고 가정 (`fault_oom_worker_guard`) | `cuda_oom` 로그(handled) | per-process VRAM 상한(35%)으로 이웃 프로세스 메모리 보호 → OOM 시 batch 분할 → 그래도 안 되면 해당 job만 실패 | worker는 살아 있음, 다른 job 정상 | defense in depth: 검증 → VRAM 상한 → OOM catch/분할 → VAE tiling |
+| **F3** LLM 서버 중단 30 s | `fault_llm_outage` | circuit open → `LLMCircuitOpen`, 503 fast-fail | 503 응답 지연(`llm_503_latency_p50_ms`), 진행 중이던 stream이 끊긴 건수 | 서버 복귀 후 half-open probe 1건 → 응답 헤더를 받는 즉시 closed (생성 완료까지 기다리지 않음). 사용자가 체감하는 중단 = 서버 재기동 + breaker cool-down(`llm_user_visible_outage_s`, `llm_first_token_after_healthy_s`) | circuit breaker, health/readiness, 다른 workload 영향 없음(격리) |
+| **F4** VRAM 과할당 | 운영자가 vLLM을 기본값 `gpu_memory_utilization=0.90`으로 재배포했다고 가정 (`fault_vram_overcommit`) | image worker 기동 실패 반복(`image_worker_restarts`), heartbeat 소실, `ImageWorkerDown`, `ImageQueueBacklog` | 프로세스별 GPU 메모리(NVML), worker 로그의 OOM 메시지 | 설정 원복 → worker 복귀 → 쌓여 있던 job 처리. queue에 남은 job은 유실되지 않음(`image_lost`, `image_backlog_drained_after_recovery_s`) | 메모리 예산표(ARCHITECTURE §4.1), 기동 전 VRAM 점검(`preflight.sh`), 설정 변경 시 suite 재실행 |
 
-〔결과: `results.md` §6 표. 탐지까지 걸린 시간, worker 복귀 시간, 장애 후 첫 성공까지 시간, 유실 job 수, 재큐잉 수, DLQ 수〕
+〔결과: `results.md` §6 표(탐지까지 걸린 시간, worker 복귀 시간, 장애 후 첫 성공까지 시간, 유실 job 수, 재큐잉 수, DLQ 수)와 §7 로그 근거 표〕
+
+지표 정의: `detected_by`는 장애 시점 이후 처음 관측된 신호와 그 시각입니다. 카운터는 장애 시점 값을 기준으로 증가분만 봅니다. 부하 구간이 끝날 때까지 처리되지 않은 job은 복구 후 다시 조회해 끝까지 추적하고, queue에서 사라진 경우만 `image_lost`로 셉니다.
 
 ## 13. 운영 자동화
 

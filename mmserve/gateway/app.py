@@ -235,6 +235,10 @@ async def llm_chat(req: Request):
                     text = (await resp.aread()).decode(errors="ignore")
                     yield f"data: {json.dumps({'error': text[:500]})}\n\n"
                     return
+                # The backend accepted the request -> it is alive. Close the breaker now rather than
+                # after the whole stream: a half-open probe would otherwise block traffic for a full
+                # generation (several seconds) after the backend has already recovered.
+                _record_success("llm")
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -252,7 +256,6 @@ async def llm_chat(req: Request):
                         except json.JSONDecodeError:
                             pass
                     yield line + "\n\n"
-            _record_success("llm")
         except httpx.TimeoutException:
             status = "timeout"
             _record_failure("llm", rid, "timeout")

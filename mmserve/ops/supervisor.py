@@ -53,6 +53,7 @@ class Service:
     overrides: dict[str, str] = field(default_factory=dict)
     log_path: Path | None = None
     _backoff: float = 1.0
+    _restart_at: float | None = None  # pending restart-policy restart (scheduled, never slept on under the lock)
 
     def full_env(self) -> dict[str, str]:
         base = dict(os.environ)
@@ -72,6 +73,7 @@ class Service:
         self.proc = subprocess.Popen(argv, env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         self.started_at = time.time()
         self.stopped_by_user = False
+        self._restart_at = None
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -156,24 +158,32 @@ class Supervisor:
                 raise SystemExit(f"service {name} failed to become healthy; see {svc.log_path}")
 
     def watch(self) -> None:
-        """Restart policy loop (like Docker's restart: on-failure / always)."""
+        """Restart policy loop (like Docker's restart: on-failure / always).
+
+        Back-off is *scheduled* (``_restart_at``) instead of slept on while holding the lock, so the
+        control API (stop/start/restart) is never blocked and never races a pending policy restart.
+        """
         while True:
             with self.lock:
+                now = time.time()
                 for svc in self.services.values():
                     if svc.proc is None or svc.alive() or svc.stopped_by_user:
+                        svc._restart_at = None if svc.stopped_by_user else svc._restart_at
                         continue
                     code = svc.proc.returncode
-                    svc.last_exit = code
                     if svc.restart == "no" or (svc.restart == "on-failure" and code == 0):
                         continue
-                    if time.time() - svc.started_at > 30:
-                        svc._backoff = 1.0  # it ran fine for a while: reset back-off
-                    self.event("exited", service=svc.name, code=code, restart_in_s=svc._backoff)
-                    time.sleep(svc._backoff)
-                    svc._backoff = min(svc._backoff * 2, 15.0)
-                    svc.restarts += 1
-                    svc.start()
-                    self.event("restarted", service=svc.name, pid=svc.proc.pid, restarts=svc.restarts)
+                    if svc._restart_at is None:
+                        svc.last_exit = code
+                        if now - svc.started_at > 30:
+                            svc._backoff = 1.0  # it ran fine for a while: reset back-off
+                        svc._restart_at = now + svc._backoff
+                        self.event("exited", service=svc.name, code=code, restart_in_s=svc._backoff)
+                        svc._backoff = min(svc._backoff * 2, 15.0)
+                    elif now >= svc._restart_at:
+                        svc.restarts += 1
+                        svc.start()
+                        self.event("restarted", service=svc.name, pid=svc.proc.pid, restarts=svc.restarts)
             time.sleep(0.2)
 
     def down(self) -> None:
@@ -211,8 +221,10 @@ def build_api(sup: Supervisor) -> FastAPI:
     def stop(name: str, timeout: float = 30.0) -> dict:
         """timeout=0 -> immediate SIGKILL (simulated outage); otherwise graceful SIGTERM first."""
         svc = get(name)
-        if timeout <= 0:
+        with sup.lock:  # mark first so the restart policy leaves it alone
             svc.stopped_by_user = True
+            svc._restart_at = None
+        if timeout <= 0:
             svc.signal(signal.SIGKILL)
             if svc.proc is not None:
                 svc.proc.wait(timeout=10)
@@ -233,10 +245,15 @@ def build_api(sup: Supervisor) -> FastAPI:
     @api.post("/services/{name}/restart")
     def restart(name: str, body: dict | None = None) -> dict:
         svc = get(name)
+        with sup.lock:  # cancel any pending policy restart before stopping
+            svc.stopped_by_user = True
+            svc._restart_at = None
         svc.stop()
         with sup.lock:
             if body and "env" in body:
                 svc.overrides = {k: str(v) for k, v in body["env"].items()}
+            if svc.alive():  # defensive: never run two copies
+                svc.stop(timeout=5)
             svc.start()
         sup.event("restart_requested", service=name, overrides=svc.overrides)
         ok = sup.wait_healthy(svc)

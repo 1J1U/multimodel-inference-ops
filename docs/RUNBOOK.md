@@ -78,9 +78,9 @@ ssh -L 3000:localhost:3000 -L 9090:localhost:9090 <server>
 ```bash
 tmux new -s bench
 . .venv/bin/activate
-make bench-quick OUT=runs/a6000-quick      # 15~20분: 파이프라인 확인용 (짧은 버전)
-make bench       OUT=runs/a6000-full       # 70~90분: 제출용
-# native 모드: python -m bench.run --platform native --suite full --out runs/a6000-full
+make bench-quick OUT=runs/a6000-quick      # 20~30분: 파이프라인 확인용 (짧은 버전)
+make bench       OUT=runs/a6000-full ARGS=--with-optional   # 1.5~2시간: 제출용 (VRAM 과할당 장애 포함)
+# native 모드: python -m bench.run --platform native --suite full --out runs/a6000-full --with-optional
 ```
 
 | 옵션 | 용도 |

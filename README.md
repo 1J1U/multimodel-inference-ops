@@ -46,8 +46,8 @@ cp .env.example .env && make up
 curl -sN localhost:8080/v1/llm/chat -H 'content-type: application/json' \
   -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 
-# 3) 전체 실험 (약 70~90분) → runs/<dir>/report/results.md + 그래프
-make bench OUT=runs/a6000-full
+# 3) 전체 실험 (약 1.5~2시간) → runs/<dir>/report/results.md + 그래프
+make bench OUT=runs/a6000-full ARGS=--with-optional
 ```
 
 GPU가 없어도 CPU mock 스택으로 전체 파이프라인(부하 → 경합 → 최적화 → 장애 주입 → 분석)을 돌려볼 수 있습니다. CI에서도 같은 방식으로 실행합니다.

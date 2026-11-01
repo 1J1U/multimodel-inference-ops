@@ -246,16 +246,26 @@ def fig_timeline(sc: Scenario, out: Path) -> str:
         for e in sc.events:
             if str(e.get("kind", "")).startswith("action_"):
                 a.axvline(e["ts"] - sc.t0, color=SERIES[7], lw=1.2, ls="--")
-    for e in sc.events:
-        if str(e.get("kind", "")).startswith("action_"):
-            ax[0].annotate(f"{e['kind'][7:]} {e.get('service', '')}", (e["ts"] - sc.t0, 100), xytext=(3, -10),
-                           textcoords="offset points", fontsize=7.5, color=SERIES[7])
     ax[-1].set_xlabel("time since load start (s)  (grey line = load start, red dashed = injected action)")
     t_max = sc.duration
     if not req.empty:
         t_max = max(t_max, float(req["t_end"].max()))
     if len(sc.m):
         t_max = max(t_max, float(sc.m["t"].max()))
+    # one label per burst of actions (pre/post actions come in quick succession and would overlap)
+    groups: list[list[dict]] = []
+    for e in sorted((e for e in sc.events if str(e.get("kind", "")).startswith("action_")), key=lambda e: e["ts"]):
+        if groups and e["ts"] - groups[-1][-1]["ts"] < 3.0:
+            groups[-1].append(e)
+        else:
+            groups.append([e])
+    for g in groups:
+        t = g[0]["ts"] - sc.t0
+        label = " → ".join(f"{e['kind'][7:]} {e.get('service', '')}" for e in g)
+        right = t > 0.6 * (t_max + 2)
+        ax[0].annotate(label, (t, 100), xytext=(-3 if right else 3, -10), textcoords="offset points",
+                       fontsize=7.5, color=SERIES[7], ha="right" if right else "left",
+                       bbox={"boxstyle": "square,pad=0.15", "fc": "white", "ec": "none", "alpha": 0.85})
     ax[-1].set_xlim(-2, t_max + 2)
     ax[0].axvspan(sc.duration, t_max + 2, color="#f1f0ec", zorder=0)
     ax[0].annotate("drain", (sc.duration, 5), xytext=(3, 0), textcoords="offset points", fontsize=7.5, color=MUTED)
@@ -356,15 +366,22 @@ def _first_after(series: pd.Series, t: float, cond) -> float | None:
     return float(hit.index[0] - t) if len(hit) else None
 
 
-def fault_metrics(sc: Scenario) -> dict[str, Any]:
+def _oversized_at(sc: Scenario) -> float | None:
+    ov = sc.meta.get("load", {}).get("image", {}).get("params", {}).get("oversized")
+    return float(min(ov["at"])) if ov and ov.get("at") else None
+
+
+def fault_metrics(sc: Scenario, recs: list[tuple[float, str, str]] | None = None) -> dict[str, Any]:
     """Detection / recovery / loss numbers for one fault scenario (None = not applicable / not observed)."""
     out: dict[str, Any] = {"scenario": sc.name}
+    lo, hi = _window(sc)
+    oom_logs = sorted(ts - sc.t0 for ts, svc, ev in (recs or []) if ev == "cuda_oom" and lo <= ts <= hi)
     acts = [e for e in sc.events if str(e.get("kind", "")).startswith("action_")
             and e.get("kind") not in ("action_restart_env",)]
     req = sc.req if not sc.req.empty else pd.DataFrame(columns=["workload", "status", "t_send", "t_end"])
     img = req[req["workload"] == "image"]
     llm = req[req["workload"] == "llm"]
-    t_f = (acts[0]["ts"] - sc.t0) if acts else None
+    t_f = (acts[0]["ts"] - sc.t0) if acts else _oversized_at(sc)  # OOM scenarios: the poison input arrives
     if t_f is not None and t_f < 0:  # fault applied before the load window (pre-actions)
         t_f = 0.0
     out["fault_at_s"] = t_f
@@ -382,7 +399,11 @@ def fault_metrics(sc: Scenario) -> dict[str, Any]:
             sig["heartbeat_lost"] = _first_after(sc.series("gw_image_workers_alive", "gateway"), t_f, lambda x: x < 1)
             sig["metrics_down"] = _first_after(sc.series("scrape_up", "image"), t_f, lambda x: x < 1)
             sig["lease_reaped"] = _first_after(inc("gw_reaped_total", "gateway"), t_f, lambda x: x > 0)
-            sig["oom_logged"] = _first_after(inc("image_oom_total", "image"), t_f, lambda x: x > 0)
+            sig["oom_counter"] = _first_after(inc("image_oom_total", "image"), t_f, lambda x: x > 0)
+            # an unhandled OOM kills the process before Prometheus scrapes the counter -> the log is the evidence
+            sig["oom_log"] = next((t - t_f for t in oom_logs if t >= t_f), None)
+            bad = img[(img["status"] == "bad_request") & (img["t_end"] >= t_f)] if len(img) else img
+            sig["rejected_400"] = float(bad["t_end"].min() - t_f) if len(bad) else None
             sig["dead_lettered"] = _first_after(sc.series("gw_image_queue", "gateway", {"state": "dlq"}), t_f,
                                                 lambda x: x > 0)
         if llm_fault:
@@ -402,31 +423,90 @@ def fault_metrics(sc: Scenario) -> dict[str, Any]:
         out["image_ok"] = int((img["status"] == "ok").sum())
         out["image_rejected_400"] = int((img["status"] == "bad_request").sum())
         out["image_failed_dlq"] = int((img["status"] == "failed").sum())
-        out["image_lost"] = int(img["status"].isin(["incomplete", "error"]).sum())
+        inc_ = img[img["status"] == "incomplete"]
+        out["image_pending_at_window_end"] = len(inc_)
+        post = sc.meta.get("post_recovery") or {}
+        if post.get("checked"):
+            out["image_done_after_recovery"] = post.get("done", 0)
+            if post.get("done", 0) == post["checked"]:
+                out["image_backlog_drained_after_recovery_s"] = post.get("waited_s")
+            out["image_lost"] = post.get("missing", 0) + post.get("unknown", 0)
+        else:  # no post-recovery check: count unresolved jobs conservatively as lost
+            out["image_lost"] = len(inc_)
         out["image_requeued"] = int((img["requeues"].fillna(0) > 0).sum()) if "requeues" in img else 0
         ok = img[img["status"] == "ok"]
         out["image_p95_s"] = float(np.percentile(ok["latency_s"], 95)) if len(ok) else None
-    up = sc.series("scrape_up", "image")
-    out["image_worker_restarts"] = int(((up.shift(1) == 1) & (up == 0)).sum()) if len(up) else None
-    oom = sc.series("image_oom_total", "image")
-    out["oom_events"] = float(oom.max() - oom.min()) if len(oom) else 0
+    rs = (sc.meta.get("restarts_during") or {}).get("image")
+    if rs is None:  # fall back to metric-endpoint drops (misses workers that die before ever coming up)
+        up = sc.series("scrape_up", "image")
+        rs = int(((up.shift(1) == 1) & (up == 0)).sum()) if len(up) else None
+    out["image_worker_restarts"] = rs
+    out["oom_events_logged"] = len(oom_logs)
     if len(llm) and ("llm" in sc.name or any(a.get("service") == "llm" for a in acts)):
         out["llm_503_fast_fail"] = int((llm["status"] == "unavailable").sum())
         out["llm_errors_or_timeouts"] = int(llm["status"].isin(["error", "timeout"]).sum())
-        fails = llm[llm["status"].isin(["unavailable", "error", "timeout"])]
-        out["llm_fail_latency_p50_ms"] = float(fails["latency_s"].median() * 1000) if len(fails) else None
+        ff = llm[llm["status"] == "unavailable"]  # fast-fail (breaker open) vs. streams cut by the crash itself
+        out["llm_503_latency_p50_ms"] = float(ff["latency_s"].median() * 1000) if len(ff) else None
         starts = [e for e in acts if e["kind"] == "action_start" and e.get("service") == "llm"]
         if starts:
-            ts = starts[0]["ts"] - sc.t0
+            healthy = starts[0]["ts"] - sc.t0  # the action returns once the server is healthy again
             out["llm_restart_took_s"] = starts[0].get("took_s")
-            ok_after = llm[(llm["status"] == "ok") & (llm["t_end"] > ts)]
-            out["llm_first_ok_after_start_s"] = float(ok_after["t_end"].min() - ts) if len(ok_after) else None
+            ok = llm[llm["status"] == "ok"].copy()
+            ok["t_tok"] = ok["t_send"] + ok["ttft_s"].fillna(ok["latency_s"])
+            ok_after = ok[ok["t_tok"] > healthy]
+            if len(ok_after):
+                first = float(ok_after["t_tok"].min())
+                # gap between "backend healthy" and "users get tokens" = breaker cool-down + probe
+                out["llm_first_token_after_healthy_s"] = first - healthy
+                if t_f is not None:
+                    out["llm_user_visible_outage_s"] = first - t_f
     vis = sc.summary("vision")
     if vis.get("n"):
         out["vision_success_rate"] = vis.get("success_rate")
         out["vision_p95_s"] = vis.get("lat_p95")
     out["dlq_at_end"] = sc.meta.get("gateway_state", {}).get("queue", {}).get("dlq")
     return out
+
+
+KEY_EVENTS = ["cuda_oom", "generate_failed", "lease_expired", "circuit_opened", "request_rejected",
+              "pressure_change", "batch_failed", "config_changed", "model_loaded", "redis_error"]
+LOG_TABLE_SKIP = {"config_changed"}  # emitted twice per scenario by the harness itself: noise in the table
+
+
+def load_log_records(run: Path) -> list[tuple[float, str, str]]:
+    """(ts, service, event) for the key events in the collected JSON-lines service logs."""
+    recs: list[tuple[float, str, str]] = []
+    for f in sorted((run / "service_logs").glob("*.jsonl")):
+        with open(f, errors="ignore") as fh:
+            for line in fh:
+                if '"event"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("event") in KEY_EVENTS:
+                    recs.append((float(o.get("ts", 0)), o.get("service", f.stem), o["event"]))
+    return recs
+
+
+def _window(sc: Scenario) -> tuple[float, float]:
+    t_end = sc.t0 + max(sc.duration, float(sc.req["t_end"].max()) if not sc.req.empty else 0) + 5
+    return sc.t0 - 2, t_end
+
+
+def log_events(recs: list[tuple[float, str, str]], S: dict[str, Scenario]) -> list[dict]:
+    """Count key structured-log events inside each scenario's time window (log-based evidence)."""
+    rows = []
+    for sc in S.values():
+        lo, hi = _window(sc)
+        c: dict[str, int] = {}
+        for ts, svc, ev in recs:
+            if lo <= ts <= hi and ev not in LOG_TABLE_SKIP:
+                c[f"{svc}:{ev}"] = c.get(f"{svc}:{ev}", 0) + 1
+        if c:
+            rows.append({"scenario": sc.name, **c})
+    return rows
 
 
 # ------------------------------------------------------------------ main
@@ -566,10 +646,11 @@ def main(argv: list[str] | None = None) -> None:
             ("llm_proc_gb", "LLM process GiB", None), ("vram_peak_gb", "GPU mem peak GiB", None)]))
 
     # 6. faults
+    recs = load_log_records(run)
     fl = [n for n in S if S[n].phase == "fault"]
     if fl:
         md.append("## 6. Fault injection\n")
-        frows = [fault_metrics(S[n]) for n in fl]
+        frows = [fault_metrics(S[n], recs) for n in fl]
         keys_ = [k for k in frows[0] if k != "scenario"]
         for r in frows[1:]:
             keys_ += [k for k in r if k not in keys_ and k != "scenario"]
@@ -580,6 +661,12 @@ def main(argv: list[str] | None = None) -> None:
         md.append(head + body)
         for n in fl:
             md.append(f"![timeline]({fig_timeline(S[n], out)})\n")
+    lrows = log_events(recs, S)
+    if lrows:
+        md.append("## 7. Log evidence (structured JSON logs, counts per scenario window)\n")
+        cols = sorted({k for r in lrows for k in r if k != "scenario"})
+        md.append(md_table(lrows, [("scenario", "scenario", lambda r: r["scenario"])] +
+                           [(k, k, (lambda kk: lambda r: str(r.get(kk, "")))(k)) for k in cols]))
     (out / "results.md").write_text("\n".join(md))
     print(f"wrote {out / 'results.md'}")
 

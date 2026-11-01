@@ -73,6 +73,9 @@ def env_info() -> dict:
     return info
 
 
+RESTART_WATCH = ("image", "vision", "llm", "gateway")
+
+
 class Runner:
     def __init__(self, args: argparse.Namespace, plat: Platform):
         self.args = args
@@ -143,6 +146,8 @@ class Runner:
             res = self.plat.crash(svc)
         elif kind == "stop":
             self.plat.stop(svc, abrupt=True)  # simulated outage: no graceful drain
+        elif kind == "stop_graceful":
+            self.plat.stop(svc, abrupt=False)  # operator-initiated: SIGTERM, let it free its memory
         elif kind == "start":
             res = self.plat.start(svc)
         elif kind == "start_nowait":
@@ -156,6 +161,37 @@ class Runner:
         events.append({"ts": time.time(), "kind": f"action_{kind}", "service": svc, "result": res,
                        "took_s": round(time.time() - t0, 2)})
         log(f"action {kind} {svc} -> {res}")
+
+    def post_recovery(self, df: pd.DataFrame, events: list) -> dict | None:
+        """Jobs still pending when the load window closed: are they lost, or just late?
+
+        Polls their final state after recovery (post-actions already ran) for up to --drain-s.
+        A job counts as lost only if the queue no longer knows it (not done/failed/queued/running).
+        """
+        if df.empty or "job_id" not in df:
+            return None
+        pend = df[(df["workload"] == "image") & (df["status"] == "incomplete") & df["job_id"].notna()]
+        ids = [str(j) for j in pend["job_id"]]
+        if not ids:
+            return {"checked": 0}
+        t0, final = time.time(), {}
+        while True:
+            for jid in ids:
+                try:
+                    r = httpx.get(f"{self.gw}/v1/jobs/{jid}", timeout=5)
+                    final[jid] = r.json().get("status", "unknown") if r.status_code == 200 else "missing"
+                except (httpx.HTTPError, ValueError):
+                    final[jid] = "unknown"
+            if all(v in ("done", "failed", "missing") for v in final.values()) or time.time() - t0 > self.args.drain_s:
+                break
+            time.sleep(2.0)
+        out = {"checked": len(ids), "waited_s": round(time.time() - t0, 1), "final": final}
+        for st in ("done", "failed", "queued", "running", "missing", "unknown"):
+            out[st] = sum(1 for v in final.values() if v == st)
+        events.append({"ts": time.time(), "kind": "post_recovery", **{k: v for k, v in out.items() if k != "final"}})
+        log(f"post-recovery check of {len(ids)} pending image jobs: "
+            f"{ {k: v for k, v in out.items() if k not in ('final', 'checked')} }")
+        return out
 
     def load_spec(self, sc: dict) -> LoadSpec:
         def wl(name: str) -> WorkloadLoad:
@@ -200,6 +236,7 @@ class Runner:
         resolved = {**sc, "config": cfg, "rates": {"llm": spec.llm.rate, "vision": spec.vision.rate,
                                                    "image": spec.image.rate}, "env_state": self.env_state}
         sampler = Sampler(TARGETS, d / "metrics.csv", interval=self.args.sample_interval).start()
+        restarts_before = {s_: self.plat.restarts(s_) for s_ in RESTART_WATCH}
         time.sleep(1.0)
         t0 = time.time()
         events.append({"ts": t0, "kind": "load_start"})
@@ -219,12 +256,17 @@ class Runner:
         events.append({"ts": time.time(), "kind": "load_end"})
         time.sleep(1.0)
         sampler.stop()
+        restarts_during = {}
+        for s_ in RESTART_WATCH:
+            a, b = restarts_before.get(s_), self.plat.restarts(s_)
+            restarts_during[s_] = None if b is None else (b if a is None or b < a else b - a)
         for act in sc.get("post", []):
             self.action(act, events)
         df = pd.DataFrame(rows)
         df.to_csv(d / "requests.csv", index=False)
+        post = self.post_recovery(df, events) if sc["phase"] == "fault" else None
         resolved.update(t0=t0, warmup_s=self.args.warmup_s, gateway_state=self.http("GET", "/admin/state"),
-                        platform_status=self.plat.status())
+                        platform_status=self.plat.status(), restarts_during=restarts_during, post_recovery=post)
         (d / "scenario.json").write_text(json.dumps(resolved, indent=2, default=str))
         with open(d / "events.jsonl", "w") as fh:
             for e in events:
@@ -324,12 +366,13 @@ def main() -> None:
     # collect service logs for post-mortem / log-based analysis
     logs = runner.out / "service_logs"
     logs.mkdir(exist_ok=True)
+    jsonl_dir = Path(os.environ.get("LOG_DIR", "run/jsonl"))
+    if jsonl_dir.exists():  # structured JSON logs (both platforms write here)
+        for f in jsonl_dir.glob("*.jsonl"):
+            shutil.copy(f, logs / f.name)
     if args.platform == "native" and Path("run/logs").exists():
         for f in Path("run/logs").glob("*.log"):
             shutil.copy(f, logs / f.name)
-        if Path(os.environ.get("LOG_DIR", "run/jsonl")).exists():
-            for f in Path(os.environ.get("LOG_DIR", "run/jsonl")).glob("*.jsonl"):
-                shutil.copy(f, logs / f.name)
     elif args.platform == "docker":
         with open(logs / "compose.log", "w") as fh:
             subprocess.run(plat.base + ["logs", "--no-color", "--timestamps"], stdout=fh,  # type: ignore[attr-defined]

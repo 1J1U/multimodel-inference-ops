@@ -167,6 +167,12 @@ class Worker:
         except OutOfMemory as e:
             self._on_oom(batch, e)
             return
+        except Exception as e:  # noqa: BLE001 - unexpected backend error: retry elsewhere, keep the worker alive
+            jlog.error("generate_failed", jobs=ids, error=repr(e)[:300])
+            for jid in ids:
+                self.q.fail(jid, f"error: {e!r}"[:200], retryable=True, max_attempts=S.max_attempts)
+                JOBS.labels("error").inc()
+            return
         finally:
             BUSY.set(0)
             with _current_lock:
