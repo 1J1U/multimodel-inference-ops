@@ -51,8 +51,9 @@ make ps
 ```bash
 conda create -n mmserve python=3.11 -y && conda activate mmserve
 conda install -c conda-forge redis -y          # redis-server
-pip install "vllm==0.6.6.post1"                 # torch 2.5.1 + torchvision 같이 설치됨
-pip install -r requirements-gpu.txt
+pip install "vllm==0.6.6.post1"                 # driver ≥ 550. torch 2.5.1 + torchvision 같이 설치됨
+# driver 530~549라면 대신: pip install "vllm==0.6.3.post1"   (torch 2.4.0, CUDA 12.1)
+pip install -r requirements-gpu.txt             # torch는 vLLM이 설치한 버전을 그대로 사용
 GPU_ID=0 make native-up                         # configs/stack.gpu.yaml 순서대로 기동, 로그는 run/logs/
 ```
 
