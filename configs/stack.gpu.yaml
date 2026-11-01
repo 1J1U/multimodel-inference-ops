@@ -1,0 +1,61 @@
+# Native GPU stack (no Docker). Requires a Python env with requirements-gpu.txt
+# and vLLM installed, plus redis-server on PATH (e.g. `conda install -c conda-forge redis`).
+# All GPU processes share one GPU: CUDA_VISIBLE_DEVICES=${GPU_ID:-0}.
+# Start: make native-up   (see docs/RUNBOOK.md)
+services:
+  redis:
+    cmd: "redis-server --port ${REDIS_PORT:-6379} --save '' --appendonly no"
+    health: "redis://localhost:${REDIS_PORT:-6379}/0"
+    restart: always
+  llm:
+    # vLLM pre-allocates gpu_memory_utilization x total VRAM for weights + KV cache.
+    cmd: >-
+      vllm serve ${LLM_MODEL:-Qwen/Qwen2.5-7B-Instruct} --host 0.0.0.0 --port 8000
+      --served-model-name llm
+      --gpu-memory-utilization ${VLLM_GPU_UTIL:-0.45}
+      --max-model-len ${VLLM_MAX_MODEL_LEN:-8192}
+      --max-num-seqs ${VLLM_MAX_NUM_SEQS:-64}
+      ${VLLM_EXTRA_ARGS:-}
+    env:
+      CUDA_VISIBLE_DEVICES: "${GPU_ID:-0}"
+    health: "http://localhost:8000/health"
+    start_timeout: 900
+  vision:
+    cmd: "python -m mmserve.vision_worker.app"
+    env:
+      PORT: "8002"
+      CUDA_VISIBLE_DEVICES: "${GPU_ID:-0}"
+      REDIS_URL: "redis://localhost:${REDIS_PORT:-6379}/0"
+      VISION_MODEL: "${VISION_MODEL:-fasterrcnn_resnet50_fpn_v2}"
+      LOG_DIR: "${LOG_DIR:-}"
+    health: "http://localhost:8002/healthz"
+  image:
+    cmd: "python -m mmserve.image_worker.main"
+    env:
+      CUDA_VISIBLE_DEVICES: "${GPU_ID:-0}"
+      REDIS_URL: "redis://localhost:${REDIS_PORT:-6379}/0"
+      IMAGE_MODEL: "${IMAGE_MODEL:-stabilityai/stable-diffusion-xl-base-1.0}"
+      METRICS_PORT: "9101"
+      WORKER_ID: image-worker-0
+      LEASE_SECONDS: "${LEASE_SECONDS:-15}"
+      OUTPUT_DIR: "./data/outputs"
+      LOG_DIR: "${LOG_DIR:-}"
+    health: "http://localhost:9101/metrics"
+    start_timeout: 900
+  gpu-exporter:
+    cmd: "python -m mmserve.gpu_exporter.main"
+    env:
+      PORT: "9400"
+      GPU_INDEXES: "${GPU_ID:-0}"
+    health: "http://localhost:9400/metrics"
+  gateway:
+    cmd: "python -m mmserve.gateway.app"
+    env:
+      PORT: "8080"
+      REDIS_URL: "redis://localhost:${REDIS_PORT:-6379}/0"
+      LLM_URL: "http://localhost:8000"
+      VISION_URL: "http://localhost:8002"
+      LLM_SERVED_NAME: llm
+      MAX_ATTEMPTS: "3"
+      LOG_DIR: "${LOG_DIR:-}"
+    health: "http://localhost:8080/healthz"

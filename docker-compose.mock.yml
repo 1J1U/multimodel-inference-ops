@@ -1,0 +1,51 @@
+# CPU-only stack with mock backends (no GPU, no model downloads). Used by CI and for review.
+#   docker compose -f docker-compose.mock.yml up -d --build
+x-mock-env: &mockenv
+  MMSERVE_BACKEND: mock
+  REDIS_URL: redis://redis:6379/0
+services:
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports: ["6379:6379"]
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 3s, timeout: 2s, retries: 5}
+  vllm:   # same service name as the GPU stack so the runner/compose commands are identical
+    build: {context: ., dockerfile: docker/Dockerfile.cpu}
+    image: mmserve-cpu:latest
+    init: true
+    command: ["python", "-m", "mmserve.llm_mock.app"]
+    environment: {<<: *mockenv, PORT: "8000", MOCK_GPU_MEMORY_UTILIZATION: "${VLLM_GPU_UTIL:-0.45}",
+                  LLM_MODEL: "${LLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}"}
+    ports: ["8000:8000"]
+    depends_on: {redis: {condition: service_healthy}}
+    restart: on-failure
+  vision-worker:
+    image: mmserve-cpu:latest
+    init: true
+    command: ["python", "-m", "mmserve.vision_worker.app"]
+    environment: {<<: *mockenv, PORT: "8002"}
+    ports: ["8002:8002"]
+    depends_on: {redis: {condition: service_healthy}, vllm: {condition: service_started}}
+    restart: on-failure
+  image-worker:
+    image: mmserve-cpu:latest
+    init: true
+    command: ["python", "-m", "mmserve.image_worker.main"]
+    environment: {<<: *mockenv, METRICS_PORT: "9101", WORKER_ID: image-worker-0, LEASE_SECONDS: "10"}
+    ports: ["9101:9101"]
+    depends_on: {redis: {condition: service_healthy}, vllm: {condition: service_started}}
+    restart: on-failure
+  gpu-exporter:
+    image: mmserve-cpu:latest
+    init: true
+    command: ["python", "-m", "mmserve.gpu_exporter.main"]
+    environment: {<<: *mockenv, PORT: "9400"}
+    ports: ["9400:9400"]
+  gateway:
+    image: mmserve-cpu:latest
+    init: true
+    command: ["python", "-m", "mmserve.gateway.app"]
+    environment: {<<: *mockenv, LLM_URL: "http://vllm:8000", VISION_URL: "http://vision-worker:8002",
+                  LLM_SERVED_NAME: llm}
+    ports: ["8080:8080"]
+    depends_on: {redis: {condition: service_healthy}}

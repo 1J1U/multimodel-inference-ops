@@ -1,0 +1,50 @@
+# Detection rules for the failure modes reproduced in the fault-injection phase.
+groups:
+  - name: mmserve
+    rules:
+      - alert: ImageWorkerDown
+        expr: gw_image_workers_alive == 0
+        for: 5s
+        labels: {severity: critical}
+        annotations: {summary: "No image worker heartbeat (crash / OOM / restart loop)"}
+      - alert: ImageWorkerRestarting
+        expr: changes(image_worker_up[5m]) > 2 or (time() - process_start_time_seconds{job="image-worker"}) < 60
+        labels: {severity: warning}
+        annotations: {summary: "Image worker restarted recently (possible crash loop)"}
+      - alert: ImageQueueBacklog
+        expr: gw_image_oldest_queued_age_seconds > 60
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "Oldest queued image job waits > 60 s"}
+      - alert: ImageDeadLetters
+        expr: gw_image_queue{state="dlq"} > 0
+        labels: {severity: warning}
+        annotations: {summary: "Image jobs were dead-lettered (poison job or repeated failures)"}
+      - alert: ImageCudaOOM
+        expr: increase(image_oom_total[5m]) > 0
+        labels: {severity: warning}
+        annotations: {summary: "CUDA OOM in the image worker"}
+      - alert: LLMCircuitOpen
+        expr: gw_circuit_state{backend="llm"} == 1
+        labels: {severity: critical}
+        annotations: {summary: "LLM backend circuit breaker is open (backend failing)"}
+      - alert: LLMTTFTSLOBurn
+        expr: histogram_quantile(0.95, sum(rate(gw_llm_ttft_seconds_bucket[1m])) by (le)) > 1.0
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "LLM TTFT p95 above 1 s SLO"}
+      - alert: VisionLatencySLOBurn
+        expr: histogram_quantile(0.95, sum(rate(gw_request_seconds_bucket{workload="vision"}[1m])) by (le)) > 0.25
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "Vision p95 above 250 ms SLO"}
+      - alert: GatewayErrorRate
+        expr: sum(rate(gw_requests_total{status=~"error|timeout"}[1m])) / clamp_min(sum(rate(gw_requests_total[1m])), 1e-9) > 0.01
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "More than 1 % of requests fail"}
+      - alert: GPUMemoryNearlyFull
+        expr: max(gpu_memory_used_bytes / gpu_memory_total_bytes) > 0.97
+        for: 30s
+        labels: {severity: warning}
+        annotations: {summary: "GPU memory > 97 % (OOM risk for the next large request)"}

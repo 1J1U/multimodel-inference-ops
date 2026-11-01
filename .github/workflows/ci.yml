@@ -1,0 +1,37 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - name: Install
+        run: |
+          sudo apt-get update && sudo apt-get install -y redis-server
+          sudo systemctl stop redis-server || true
+          pip install -r requirements-dev.txt
+      - name: Lint
+        run: ruff check mmserve bench tests scripts
+      - name: Unit tests
+        run: pytest -q
+      - name: Compose files are valid
+        run: |
+          cp .env.example .env
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.mock.yml config -q
+      - name: End-to-end on the CPU mock stack (smoke + fault injection)
+        run: |
+          mkdir -p run
+          LOG_DIR=run/jsonl nohup python -m mmserve.ops.supervisor --stack configs/stack.mock.yaml --run-dir run > run/supervisor.out 2>&1 &
+          python scripts/wait_ready.py http://localhost:8080/readyz 120
+          python -m bench.run --platform native --suite quick --out runs/ci \
+            --only smoke,base_llm_r1,base_vision_r10,base_image_r0.15,mix_naive,fault_image_worker_crash,fault_oom_guarded
+          test -f runs/ci/report/results.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: ci-run, path: "runs/ci\nrun/logs"}

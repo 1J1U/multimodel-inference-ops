@@ -1,0 +1,12 @@
+# CPU services: gateway, workers' shared code, benchmark harness, mock backends
+fastapi>=0.110,<1.0
+uvicorn[standard]>=0.29
+httpx>=0.27
+redis>=5.0
+prometheus-client>=0.20
+pyyaml>=6.0
+pillow>=10.0
+numpy>=1.26
+pandas>=2.1
+matplotlib>=3.8
+nvidia-ml-py>=12.535

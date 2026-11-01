@@ -1,0 +1,7 @@
+# GPU workers (installed on top of a CUDA-enabled PyTorch: see docker/Dockerfile.gpu)
+-r requirements.txt
+diffusers==0.31.0
+transformers>=4.44,<5
+accelerate>=0.33
+safetensors>=0.4
+# torch / torchvision come from the base image (pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime)

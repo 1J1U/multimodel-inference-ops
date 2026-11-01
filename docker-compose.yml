@@ -1,0 +1,145 @@
+# GPU stack: all three workloads share ONE GPU (GPU_ID). See docs/ARCHITECTURE.md.
+#   cp .env.example .env && docker compose up -d --build
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ["${GPU_ID:-0}"]
+            capabilities: [gpu, utility]
+x-py-health: &pyhealth
+  interval: 5s
+  timeout: 3s
+  retries: 3
+
+services:
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports: ["${REDIS_PORT:-6379}:6379"]
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 3s, timeout: 2s, retries: 5}
+    restart: unless-stopped
+
+  vllm:
+    <<: *gpu
+    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.6.6.post1}
+    init: true
+    ipc: host
+    command: >-
+      --model ${LLM_MODEL:-Qwen/Qwen2.5-7B-Instruct} --served-model-name llm
+      --gpu-memory-utilization ${VLLM_GPU_UTIL:-0.45}
+      --max-model-len ${VLLM_MAX_MODEL_LEN:-8192} --max-num-seqs ${VLLM_MAX_NUM_SEQS:-64}
+      ${VLLM_EXTRA_ARGS:-}
+    environment:
+      - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-0}
+      - HF_TOKEN=${HF_TOKEN:-}
+      # older drivers: skip the image's "cuda>=12.x" runtime check and rely on CUDA minor-version compatibility
+      - NVIDIA_DISABLE_REQUIRE=${NVIDIA_DISABLE_REQUIRE:-0}
+    volumes: ["${HF_CACHE:-~/.cache/huggingface}:/root/.cache/huggingface"]
+    ports: ["8000:8000"]
+    healthcheck:
+      <<: *pyhealth
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/health')"]
+      start_period: 900s
+    restart: on-failure
+
+  vision-worker:
+    <<: *gpu
+    build: {context: ., dockerfile: docker/Dockerfile.gpu}
+    image: mmserve-gpu:latest
+    init: true
+    command: ["python", "-m", "mmserve.vision_worker.app"]
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - PORT=8002
+      - VISION_MODEL=${VISION_MODEL:-fasterrcnn_resnet50_fpn_v2}
+      - LOG_DIR=/logs
+    volumes: ["${TORCH_CACHE:-~/.cache/torch}:/models/torch", "./run/jsonl:/logs"]
+    ports: ["8002:8002"]
+    # start GPU workers only after vLLM has profiled memory and allocated its KV cache,
+    # so its profiling is not disturbed by other processes allocating at the same time
+    depends_on: {redis: {condition: service_healthy}, vllm: {condition: service_healthy}}
+    healthcheck:
+      <<: *pyhealth
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8002/healthz')"]
+      start_period: 300s
+    restart: on-failure
+
+  image-worker:
+    <<: *gpu
+    image: mmserve-gpu:latest
+    init: true
+    command: ["python", "-m", "mmserve.image_worker.main"]
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - IMAGE_MODEL=${IMAGE_MODEL:-stabilityai/stable-diffusion-xl-base-1.0}
+      - METRICS_PORT=9101
+      - WORKER_ID=image-worker-0
+      - LEASE_SECONDS=${LEASE_SECONDS:-15}
+      - OUTPUT_DIR=/outputs
+      - LOG_DIR=/logs
+      - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-0}
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes: ["${HF_CACHE:-~/.cache/huggingface}:/models/hf", "./data/outputs:/outputs", "./run/jsonl:/logs"]
+    ports: ["9101:9101"]
+    depends_on:
+      redis: {condition: service_healthy}
+      vision-worker: {condition: service_healthy}
+    healthcheck:
+      <<: *pyhealth
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:9101/metrics')"]
+      start_period: 600s
+    restart: on-failure
+
+  gpu-exporter:
+    <<: *gpu
+    build: {context: ., dockerfile: docker/Dockerfile.cpu}
+    image: mmserve-cpu:latest
+    init: true
+    pid: host            # resolve which host process owns which GPU memory
+    command: ["python", "-m", "mmserve.gpu_exporter.main"]
+    environment: [PORT=9400, "GPU_INDEXES=${GPU_ID:-0}"]
+    ports: ["9400:9400"]
+    restart: unless-stopped
+
+  gateway:
+    image: mmserve-cpu:latest
+    init: true
+    command: ["python", "-m", "mmserve.gateway.app"]
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - LLM_URL=http://vllm:8000
+      - VISION_URL=http://vision-worker:8002
+      - LLM_SERVED_NAME=llm
+      - MAX_ATTEMPTS=3
+      - LOG_DIR=/logs
+    volumes: ["./run/jsonl:/logs"]
+    ports: ["8080:8080"]
+    depends_on:
+      redis: {condition: service_healthy}
+      gpu-exporter: {condition: service_started}
+    healthcheck:
+      <<: *pyhealth
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8080/healthz')"]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=15d"]
+    volumes: ["./configs/prometheus:/etc/prometheus:ro"]
+    ports: ["9090:9090"]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/mmserve.json
+    volumes:
+      - ./configs/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./configs/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+    restart: unless-stopped

@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 2s
+  evaluation_interval: 5s
+rule_files: ["alerts.yml"]
+scrape_configs:
+  - job_name: gateway
+    static_configs: [{targets: ["gateway:8080"]}]
+  - job_name: vllm
+    static_configs: [{targets: ["vllm:8000"]}]
+  - job_name: vision-worker
+    static_configs: [{targets: ["vision-worker:8002"]}]
+  - job_name: image-worker
+    static_configs: [{targets: ["image-worker:9101"]}]
+  - job_name: gpu
+    static_configs: [{targets: ["gpu-exporter:9400"]}]

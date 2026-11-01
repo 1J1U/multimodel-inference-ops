@@ -1,0 +1,54 @@
+# Native CPU-only stack: every GPU workload is replaced by a mock that emulates
+# timing / VRAM behaviour (see mmserve/common/mockgpu.py). Used by CI and for
+# reviewing the pipeline without a GPU.  Start: make mock-up
+services:
+  redis:
+    cmd: "redis-server --port ${REDIS_PORT:-6379} --save '' --appendonly no"
+    health: "redis://localhost:${REDIS_PORT:-6379}/0"
+    restart: always
+  llm:
+    cmd: "python -m mmserve.llm_mock.app"
+    env:
+      PORT: "8000"
+      MMSERVE_BACKEND: mock
+      REDIS_URL: "redis://localhost:${REDIS_PORT:-6379}/0"
+      MOCK_GPU_MEMORY_UTILIZATION: "${VLLM_GPU_UTIL:-0.45}"
+      LLM_MODEL: "${LLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}"
+    health: "http://localhost:8000/health"
+  vision:
+    cmd: "python -m mmserve.vision_worker.app"
+    env:
+      PORT: "8002"
+      MMSERVE_BACKEND: mock
+      REDIS_URL: "redis://localhost:${REDIS_PORT:-6379}/0"
+      LOG_DIR: "${LOG_DIR:-}"
+    health: "http://localhost:8002/healthz"
+  image:
+    cmd: "python -m mmserve.image_worker.main"
+    env:
+      MMSERVE_BACKEND: mock
+      REDIS_URL: "redis://localhost:${REDIS_PORT:-6379}/0"
+      METRICS_PORT: "9101"
+      WORKER_ID: image-worker-0
+      LEASE_SECONDS: "${LEASE_SECONDS:-10}"
+      OUTPUT_DIR: "./data/outputs"
+      LOG_DIR: "${LOG_DIR:-}"
+    health: "http://localhost:9101/metrics"
+  gpu-exporter:
+    cmd: "python -m mmserve.gpu_exporter.main"
+    env:
+      PORT: "9400"
+      MMSERVE_BACKEND: mock
+      REDIS_URL: "redis://localhost:${REDIS_PORT:-6379}/0"
+    health: "http://localhost:9400/metrics"
+  gateway:
+    cmd: "python -m mmserve.gateway.app"
+    env:
+      PORT: "8080"
+      REDIS_URL: "redis://localhost:${REDIS_PORT:-6379}/0"
+      LLM_URL: "http://localhost:8000"
+      VISION_URL: "http://localhost:8002"
+      LLM_SERVED_NAME: llm
+      MAX_ATTEMPTS: "3"
+      LOG_DIR: "${LOG_DIR:-}"
+    health: "http://localhost:8080/healthz"
