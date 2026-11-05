@@ -48,6 +48,7 @@
 | 도구 | 활용 범위 |
 |---|---|
 | Anthropic Claude (AI coding assistant) | 지원자가 정한 요구사항과 설계 방향에 따라 서비스 코드, 실험 harness, 설정 파일, 테스트, 문서의 **초안 작성**. 코드 리뷰, 오류 원인 분석 보조, 실험 결과 표와 그래프 생성 코드 작성 |
+| Cursor (AI coding agent) | 지원자의 지시에 따라 서버에서 측정 실행 보조(스택 기동·종료, suite 실행), 로그와 결과 정리, supervisor 재시작 상한·기동 전 VRAM 검사·ForeignGPUProcess alert 코드와 테스트 작성, 문서 수정 초안. 커밋의 `Co-authored-by: Cursor` 표기가 이 사용에 해당합니다 |
 
 ## 6. 이 저장소에서 구현한 범위
 
