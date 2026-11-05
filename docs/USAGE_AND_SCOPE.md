@@ -62,8 +62,8 @@
 | 기동 | Docker Compose와, Docker 없이 쓰는 process supervisor. `docker-compose.yml`, `mmserve/ops/supervisor.py` |
 | 관측 | Prometheus alert, Grafana dashboard, NVML exporter. `configs/` |
 | 2026-11-02 실행에서 고친 것 | `mmserve/vision_worker/backends.py`: torchvision 0.20에서 `detection.get_model_weights`가 빠져 비전 worker가 죽어서, `torchvision.models.get_model_weights`로 바꿈. Redis는 conda 기본 5.0.3이 `HELLO`와 `LMOVE`를 못 해 헬스체크가 600초 동안 실패해서, 실행 스크립트에서 `redis-server` 7.2.8로 고정 |
-| 2026-11-02 측정 | baseline, 혼합 부하 4단계, overload 2개, `gpu_memory_utilization` 0.40/0.50, BF16 기준점. 0.60은 예산 과할당으로 기동 OOM 28회. AWQ는 스택 밖 프로세스가 약 17 GiB를 잡아 기동 OOM 26회이고 비교는 미측정. 이미지 장애 4종의 A6000 숫자는 11월 5일. LLM 중단과 예산 0.90 주입은 CPU mock `results/mock-final` |
-| 2026-11-05 측정 | GPU 2에서 `fault_image_worker_crash`, `fault_oom_unguarded`, `fault_oom_guarded`, `fault_oom_worker_guard`. 유실 0. vLLM은 재시작하지 않음. `fault_llm_outage`와 인위적 `fault_vram_overcommit`은 아직 없음 |
+| 2026-11-02 측정 | baseline, 혼합 부하 4단계, overload 2개, `gpu_memory_utilization` 0.40/0.50, BF16 기준점. 0.60은 예산 과할당으로 기동 OOM 28회. AWQ는 스택 밖 프로세스가 약 17 GiB를 잡아 기동 OOM 26회. 그날의 비교 숫자는 없음. 이미지 장애 4종의 A6000 숫자는 11월 5일. LLM 중단과 예산 0.90 주입은 CPU mock `results/mock-final` |
+| 2026-11-05 측정 | GPU 2에서 `fault_image_worker_crash`, `fault_oom_unguarded`, `fault_oom_guarded`, `fault_oom_worker_guard`. 유실 0. vLLM은 재시작하지 않음. 같은 날 NVML GPU 0에서 `cfg_llm_bf16`, `cfg_llm_awq`, `cfg_llm_awq_lowmem`과 혼합 4단계 3회. `results/awq-2026-11-05`, `results/mix-repeats-2026-11-05`. `fault_llm_outage`와 인위적 `fault_vram_overcommit`은 아직 없음 |
 | 2026-11-05 supervisor | 기동 중 OOM처럼 health를 통과하지 못한 종료는 backoff를 1초로 되돌리지 않음. 재시작은 8회에서 `restart_gave_up`. vLLM `start()` 전에 `nvidia-smi` 여유와 `gpu_memory_utilization × 총량`을 비교하고, 부족하면 띄우지 않고 `start_refused`. 이 검사는 시작 직전 한 시점만 봅니다. `mmserve/ops/supervisor.py`. `ForeignGPUProcess` alert는 `configs/prometheus/alerts.yml` |
 
 ## 7. 지원자가 직접 한 일
@@ -72,7 +72,7 @@
 
 | 항목 | 내용 |
 |---|---|
-| 외부 프로세스 추적 | `llm.log`의 기동 OOM을 두 건으로 구분. 0.60(28회)은 예산이 이웃 점유와 더하면 카드보다 큼. AWQ(26회)는 스택 밖 pid 1911417(`python3`)의 GPU 점유. H5는 환경 문제로 미검증 |
+| 외부 프로세스 추적 | `llm.log`의 기동 OOM을 두 건으로 구분. 0.60(28회)은 예산이 이웃 점유와 더하면 카드보다 큼. AWQ(26회)는 스택 밖 pid 1911417(`python3`)의 GPU 점유. 11월 2일 시점의 H5는 환경 문제로 미검증. 11월 5일 재측정은 보고서 §11 |
 | suite 순서 | vLLM을 재시작하지 않는 장애 4종을 config 재시작보다 앞에 둠. `bench/suite.py` |
 | 재시작 상한 | health를 통과하기 전에는 backoff를 1초로 되돌리지 않음. 8회에서 `restart_gave_up` |
 | 기동 전 VRAM 검사 | `start()` 직전 여유와 예산을 비교해 `start_refused`. 0.60은 첫 시도 전에 걸림. AWQ는 요청 시점 점유가 기록에 없어, 늦어도 두 번째 시도 전에 걸림. 로딩 중 점유 증가는 재시작 상한과 `ForeignGPUProcess`가 맡음 |

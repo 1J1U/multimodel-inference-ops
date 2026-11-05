@@ -1,6 +1,8 @@
 # Native GPU stack (no Docker). Requires a Python env with requirements-gpu.txt
 # and vLLM installed, plus redis-server on PATH (e.g. `conda install -c conda-forge redis`).
 # All GPU processes share one GPU: CUDA_VISIBLE_DEVICES=${GPU_ID:-0}.
+# PCI_BUS_ID keeps that index equal to nvidia-smi. Without it, CUDA 0 can be a
+# Blackwell GPU (sm_120) that this vLLM/PyTorch build cannot execute.
 # Start: make native-up   (see docs/RUNBOOK.md)
 services:
   redis:
@@ -18,6 +20,7 @@ services:
       ${VLLM_EXTRA_ARGS:-}
     env:
       CUDA_VISIBLE_DEVICES: "${GPU_ID:-0}"
+      CUDA_DEVICE_ORDER: "PCI_BUS_ID"
     health: "http://localhost:8000/health"
     start_timeout: 900
   vision:
@@ -25,6 +28,7 @@ services:
     env:
       PORT: "8002"
       CUDA_VISIBLE_DEVICES: "${GPU_ID:-0}"
+      CUDA_DEVICE_ORDER: "PCI_BUS_ID"
       REDIS_URL: "redis://localhost:${REDIS_PORT:-6379}/0"
       VISION_MODEL: "${VISION_MODEL:-fasterrcnn_resnet50_fpn_v2}"
       LOG_DIR: "${LOG_DIR:-}"
@@ -33,6 +37,7 @@ services:
     cmd: "python -m mmserve.image_worker.main"
     env:
       CUDA_VISIBLE_DEVICES: "${GPU_ID:-0}"
+      CUDA_DEVICE_ORDER: "PCI_BUS_ID"
       REDIS_URL: "redis://localhost:${REDIS_PORT:-6379}/0"
       IMAGE_MODEL: "${IMAGE_MODEL:-stabilityai/stable-diffusion-xl-base-1.0}"
       METRICS_PORT: "9101"

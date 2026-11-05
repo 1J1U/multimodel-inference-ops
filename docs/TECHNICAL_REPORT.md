@@ -1,8 +1,8 @@
 # Technical Report — 단일 GPU Multi-Model 추론 운영: 경합 분석과 최적화
 
 > **측정:** 2026-11-02, RTX A6000 1장, native supervisor. 본 실험은 GPU 0, BF16 기준점은 GPU 1. 원본은 [`results/a6000-full/report/results.md`](../results/a6000-full/report/results.md)입니다.
-> 포화로 건너뛴 단계(LLM 16 req/s, vision 60/80/120 img/s)와, 지연 숫자가 없는 단계(`cfg_gmu_0.60`, AWQ 2개, `fault_llm_outage`, `fault_vram_overcommit`)를 구분합니다. 0.60은 예산 과할당, AWQ는 스택 밖 프로세스의 GPU 점유 때문에 기동하지 못했습니다(§12). `fault_image_worker_crash`와 `fault_oom_*` 3개는 2026-11-05 GPU 2에서 측정했습니다.
-> 모든 수치는 같은 GPU, 같은 부하에서의 상대 비교입니다.
+> 포화로 건너뛴 단계(LLM 16 req/s, vision 60/80/120 img/s)와, 지연 숫자가 없는 단계(`cfg_gmu_0.60`, `fault_llm_outage`, `fault_vram_overcommit`)를 구분합니다. 0.60은 예산 과할당 때문에 기동하지 못했습니다(§12). AWQ 3단계와 혼합 4단계 3회는 2026-11-05 NVML GPU 0에서 측정했습니다(§9, §11, [`results/awq-2026-11-05`](../results/awq-2026-11-05/report/results.md)). `fault_image_worker_crash`와 `fault_oom_*` 3개는 같은 날 GPU 2입니다.
+> 모든 수치는 같은 GPU, 같은 부하에서의 상대 비교입니다. 11월 2일 BF16 첫 응답 0.82초와 11월 5일 BF16 첫 응답 2.25초는 다른 실행입니다.
 
 ## 목차
 1. 문제 정의
@@ -150,7 +150,7 @@ GPU 기준으로 합은 1을 넘으므로 경합이 반드시 생기는 조건�
 | H2 | 이미지 생성이 GPU를 양보하면 LLM TPOT와 vision p95가 단독 수준으로 돌아오고, 대가는 이미지 지연이다 | `mix_opt1` vs `mix_opt2` | LLM TTFT 12.7 → 8.27 s, TPOT 0.137 → 0.133 s. Vision p95 1.46 → 1.84 s. Image p95 81 → 108 s, yield 평균 0.68 s | **부분 채택.** 이미지 대가는 맞고, interactive 지표는 단독(TTFT 0.19 s, vision 0.14 s)까지 돌아오지 않음. Vision 개선의 대부분은 opt1 배치 |
 | H3 | admission을 두면 받아들인 요청의 지연이 SLO 안에 머문다 | 용량 1.5배, limit 없음 vs LLM 73 / vision 4 | 받은 요청 p95: LLM 64 → 13 s (TTFT 57 → 4.6 s), vision 58 → 0.36 s. 429는 LLM 422, vision 1301. 제공 요청 기준 달성률 LLM 0.5% → 41%, vision 0% → 19% | **부분 채택.** 꼬리는 줄지만 LLM TTFT 1 s SLO에는 미달 |
 | H4 | KV 예산이 동시 시퀀스 상한이다. 작으면 TTFT가 늘고, 크면 다른 모델 VRAM이 없다 | 긴 프롬프트 3k/256, gmu 0.40/0.50/0.60 | 0.40: KV 66,736 토큰, waiting 최대 120, TTFT p95 73.6 s, preempt 19, VRAM 44.5 GiB. 0.50: KV 155,728, waiting 82, TTFT p95 36.8 s, preempt 12, VRAM 47.6 GiB. KV 사용률 둘 다 0.999. 0.60은 LLM health check 실패 | **부분 채택.** 0.40→0.50에서 KV와 TTFT는 가설 방향. 0.60은 다른 모델이 떠 있는 상태에서 LLM이 준비되지 않아 지연 숫자 없음 |
-| H5 | 같은 `gpu_memory_utilization`에서 AWQ로 바꿔도 VRAM은 줄지 않고, 아낀 weight가 KV로 간다 | BF16 0.45 vs AWQ 0.45 vs AWQ 0.25 | BF16만 측정. 용량의 0.8배(6.6 req/s)에서 TTFT p95 0.82 s, TPOT p95 61 ms, KV 111,232 토큰, VRAM 피크 45.3 GiB, SLO 달성 97%. AWQ는 가중치 비교 전에, 스택 밖 pid 1911417이 약 17 GiB를 잡아 예산 21.39 GiB가 들어가지 못함 | **환경 문제로 미검증.** AWQ가 VRAM을 줄이지 못해서가 아님 |
+| H5 | 같은 `gpu_memory_utilization`에서 AWQ로 바꿔도 VRAM은 줄지 않고, 아낀 weight가 KV로 간다 | 2026-11-05 NVML GPU 0, 도착률 6.56 req/s, BF16 0.45 / AWQ 0.45 / AWQ 0.25, 각 1회 | 예산 0.45에서 weight 14.25 → 5.20 GiB, KV 110,160 → 271,360 토큰, 엔진 중앙값 21.58 → 20.89 GiB, 카드 피크 34.0 → 33.0 GiB. 예산 0.25는 카드 피크 23.6 GiB, KV 93,856. 11월 2일 GPU 1의 BF16(TTFT p95 0.82 s, VRAM 45.3 GiB)은 외부 점유가 끼어든 다른 실행이라 이 비교의 기준으로 쓰지 않음 | **채택.** 예산을 유지하면 카드는 거의 비지 않고 아낀 weight가 KV로 감. 카드를 비우려면 예산을 내려야 하고, 그때 KV는 BF16보다 작아짐 |
 | H6 | Vision은 직렬 처리 때문에 용량이 낮고, dynamic batching으로 용량이 오른다 | 같은 28.7 img/s | 배치 없음: 처리량 25.3/s, p95 8.47 s, queue p95 8.4 s, 달성률 0%, GPU 31%. 배치(평균 3.0): 처리량 28.9/s, p95 0.259 s, 달성률 95%, GPU 29% | **채택** |
 
 ## 9. 최적화와 결과 비교
@@ -165,6 +165,8 @@ GPU 기준으로 합은 1을 넘으므로 경합이 반드시 생기는 조건�
 | opt3 | + image batch 최대 2 | image 처리량 일부 회복 | 7.98 s / 133 ms | 1.24 s | 108 s |
 
 도착률은 세 단계 모두 LLM 4.12 req/s, vision 9.72 img/s, image 0.28 job/s이고 성공률은 1.0입니다. opt3에서 SLO 달성률은 LLM 37%, vision 38%, image 0%입니다. Image 처리량은 로그 기준 naive·opt1 0.17/s에서 opt2·opt3 0.12/s로 줄었습니다. opt3의 이미지 배치가 이 부하에서 p95를 되돌리지는 못했습니다.
+
+2026-11-05 NVML GPU 0에서 같은 4단계를 3회 반복했습니다. 원본은 [`results/mix-repeats-2026-11-05`](../results/mix-repeats-2026-11-05/summary.csv)입니다. 위 표는 11월 2일 1회 측정으로 둡니다. 반복의 절대 지연은 그보다 큽니다. 1회차 naive vision은 n=1,410 중 성공률 0.518이고, 요청 로그에 클라이언트 60초 timeout이 680건입니다. 2·3회차는 성공률 1.0, vision p95 42.5초와 47.4초입니다. 배치를 켠 opt1의 vision p95는 2.12–2.52초라, 대기열이 배치로 줄어든다는 방향은 같습니다. opt2의 LLM TTFT p95는 8.33–10.67초, opt3는 8.72–8.75초입니다. 11월 2일에 8.27초와 7.98초로 보였던 차이는 이 범위 안입니다. opt2·opt3의 image p95는 110.8–111.5초로 세 번 모였습니다.
 
 추가 적용 항목:
 
@@ -181,22 +183,25 @@ GPU 기준으로 합은 1을 넘으므로 경합이 반드시 생기는 조건�
 | KV 예산 0.40 → 0.50 | KV 6.7만 → 15.6만 토큰, 긴 문맥 TTFT p95 74 → 37 s | VRAM 피크 44.5 → 47.6 GiB. 0.60은 옆 프로세스와 더하면 카드에 안 들어감 (§12) | `cfg_gmu_*` |
 | image lease TTL 15초 | 죽은 worker의 작업을 15초 안에 회수. 강제 종료 실측은 신호 0.005초 → lease 15초 → 재처리 완료 29.2초, 유실 0 | TTL이 복구 29.2초의 약 절반. 더 줄이면 아직 돌고 있는 긴 이미지 작업을 죽은 것으로 보고 다시 넣을 위험이 커짐 | `fault_image_worker_crash` |
 | image OOM guard | worker 재시작 0. 정상 768 작업은 장애 시각 6초 뒤에 이미 끝났고, 그 뒤에도 768 배치가 계속됨 | `cuda_oom` 로그는 52.2초. 2048 배치가 프로세스 상한 16.6 GiB에 걸린 뒤 4→2→1로 쪼개며 7번 OOM. 방어가 없으면 탐지(프로세스 종료)는 5.95초지만 재시작 3회 | `image-worker.jsonl`, `fault_oom_*` |
-| AWQ | 이번 실행에서 측정값 없음 | 품질 비교도 없음. 원인은 §12의 외부 프로세스 | 환경 문제로 미검증 |
+| AWQ, 예산 0.45 유지 | weight 14.25 → 5.20 GiB, KV 110,160 → 271,360 토큰. 같은 실행에서 TTFT p95 2.25 → 0.343 s, TPOT p95 77 → 55 ms, 달성 75% → 99% | 카드 피크 34.0 → 33.0 GiB. 품질 점수 없음. 1회 | 2026-11-05 `cfg_llm_bf16` vs `cfg_llm_awq` |
+| AWQ, 예산 0.25 | 카드 피크 23.6 GiB, 엔진 11.47 GiB, TTFT p95 0.325 s, 달성 100% | KV 93,856으로 BF16 0.45보다 작음 | 같은 실행 `cfg_llm_awq_lowmem` |
 
 **비용 관점.** 이번 혼합 부하(용량의 약 50/50/60%)에서는 정책을 모두 켜도 세 SLO가 동시에 성립하지 않습니다. GPU를 나누는 기준은 단독으로 목표를 지키는 구간입니다. LLM 약 4 req/s(knee 8 req/s는 TTFT 1.74 s), vision은 배치 시 약 29 img/s, image 0.3 job/s. 이 합을 한 카드에 실으면 경합이 납니다.
 
 ## 11. Model Version / Configuration 변경 영향
 
-원본은 `results.md` §5와 `config_gmu.png`입니다. 긴 프롬프트 시나리오의 도착률은 3.05 req/s, 출력은 256 토큰입니다.
+긴 프롬프트의 원본은 `results/a6000-full/report/results.md` §5와 `config_gmu.png`입니다. 그 시나리오의 도착률은 3.05 req/s, 출력은 256 토큰입니다. AWQ 세 단계의 원본은 [`results/awq-2026-11-05`](../results/awq-2026-11-05/report/results.md)입니다.
 
 | 변경 | 측정 | 운영 판단 |
 |---|---|---|
 | gmu 0.40 → 0.50 | KV 66,736 → 155,728 토큰. running 최대 28 → 64, waiting 최대 120 → 82. TTFT p95 73.6 → 36.8 s, TPOT p95 63 → 113 ms. preempt 19 → 12. VRAM 44.5 → 47.6 GiB. KV 사용률 0.999 | 예산을 올리면 긴 문맥의 대기가 줄고 decode는 느려짐. 48 GB에서 0.50은 다른 모델과 공존할 여유가 거의 없음 |
 | gmu 0.60 | LLM health check 실패. vision·redis·image worker는 살아 있음 | 세 모델이 올라간 상태에서 0.60은 이번 스택으로 기동하지 못함. 지연 비교는 없음 |
 | BF16, gmu 0.45, 짧은 프롬프트 6.6 req/s | TTFT p95 0.82 s, TPOT p95 61 ms, 789 tok/s, KV 111,232, VRAM 45.3 GiB, SLO 달성 97% | 공존 예산 0.45에서 용량의 80% 부하는 TTFT 목표 안. 측정 후반(06:58:54–07:00:24 UTC)에 스택 밖 `python3`가 같은 GPU에서 0.88 GiB에서 12.40 GiB로 늘었음. SM 점유는 기록이 없어, 이 기준점이 간섭을 받지 않았다고 단정할 수 없음 |
-| BF16 → AWQ, 예산 0.45 유지 | 측정 없음 | 공용 GPU의 외부 프로세스(pid 1911417, 약 17.4 GiB) 때문에 재시작이 기동 OOM. AWQ 비교는 미측정 |
-| AWQ + 예산 0.25 | 측정 없음 | 같은 점유가 남은 상태에서 이어진 설정. 비교 없음 |
+| BF16 → AWQ, 예산 0.45 유지 | 2026-11-05 NVML GPU 0, 도착률 6.56 req/s, n=558, 각 1회. weight 14.25 → 5.20 GiB, KV 예약 5.88 → 14.49 GiB, KV 용량 110,160 → 271,360 토큰. 엔진 중앙값 21.58 → 20.89 GiB, 카드 피크 34.0 → 33.0 GiB. TTFT p95 2.25 → 0.343 s, TPOT p95 77 → 55 ms, 6.07 → 6.18 req/s, 777 → 791 tok/s, 달성 75% → 99%. AWQ 성공 557/558. 오류 1건은 gateway `upstream unavailable` | 예산을 유지하면 카드는 거의 비지 않고 아낀 weight가 KV가 됨. 지연 비교의 BF16은 이 실행의 2.25초. 11월 2일 GPU 1의 0.82초는 후반에 외부 프로세스가 12.4 GiB까지 커진 다른 측정 |
+| AWQ + 예산 0.25 | 같은 도착률. KV 93,856 토큰(예약 5.01 GiB), 엔진 11.47 GiB, 카드 피크 23.6 GiB. TTFT p95 0.325 s, TPOT p95 55 ms, 6.24 req/s, 798 tok/s, 달성 100% | 예산을 내려야 카드가 비고, KV는 BF16 0.45보다 작아짐. 이 부하의 지연은 예산 0.45 AWQ와 비슷 |
 | vLLM 기본값 0.90 | 측정 없음 | `fault_vram_overcommit`이 실행 전에 종료 |
+
+11월 5일 비교가 도는 동안 vision worker 1.71 GiB, image worker 9.14 GiB, 스택 밖 `python` 중앙값 0.64 GiB가 같은 GPU에 올라 있었습니다. 트래픽은 LLM만 넣었습니다. 11월 2일의 약 17 GiB 점유와는 크기가 다릅니다. 품질 점수는 없습니다. 이 호스트의 NVML 6–7은 RTX PRO 5000 Blackwell입니다. `CUDA_DEVICE_ORDER=PCI_BUS_ID`로 NVML 0(A6000, 드라이버 580.178.04)에 고정한 측정입니다. 그 환경 변수가 없으면 CUDA 0이 Blackwell이 되고, 이 PyTorch는 `no kernel image is available for execution on the device`로 vLLM이 죽습니다. `configs/stack.gpu.yaml`에 같은 값을 넣었습니다.
 
 **변경 관리 원칙.** 모델이나 설정을 바꿀 때는 같은 suite의 해당 시나리오를 다시 돌려(`--only config`) 전후를 비교한 뒤 반영합니다(§13).
 
@@ -277,9 +282,9 @@ LLM을 30초 멈추는 `fault_llm_outage`는 A6000 숫자가 없습니다. mock�
 
 - **단일 노드, 단일 Redis:** HA가 없습니다. 운영에서는 Redis Sentinel이나 managed queue, gateway 다중화가 필요하고, in-flight 카운터도 공유 저장소로 옮겨야 합니다.
 - **협력적 선점의 한계:** step 사이에서만 양보합니다. 저부하 이미지 p50 2.84 s / 20 step이면 step 하나가 약 140 ms입니다. opt2의 yield 평균은 0.68 s였고, 그 상태에서 LLM TTFT p95는 8.3 s로 1 s 목표 밖에 있습니다. MPS의 SM 비율 제한이나 GPU 분리와 비교 실험이 필요합니다.
-- **이번 실측의 구멍:** `fault_llm_outage`와 인위적 `fault_vram_overcommit`(예산 0.90 주입)은 A6000에서 돌리지 않았습니다. 예산 0.60과 AWQ 재시작은 기동 OOM이라 지연 숫자가 없고, 둘 다 §12의 실측 장애입니다. H5는 환경 문제로 검증하지 못했습니다.
+- **이번 실측의 구멍:** `fault_llm_outage`와 인위적 `fault_vram_overcommit`(예산 0.90 주입)은 A6000에서 돌리지 않았습니다. 11월 2일 예산 0.60과 AWQ 재시작은 기동 OOM이라 그날의 지연 숫자가 없고, 둘 다 §12의 실측 장애입니다. H5는 11월 5일 같은 카드 비교로 채택했습니다. AWQ 비교는 1회입니다.
 - **품질 평가 미실시:** AWQ와 해상도 정책의 품질 영향을 정량화하지 않았습니다. 다음 단계에서 LLM은 소규모 평가셋, 이미지는 CLIP score로 확인할 계획입니다.
 - **부하 모델:** 합성 프롬프트와 Poisson 도착은 실제 트래픽의 시간대 패턴이나 길이 분포와 다릅니다. 운영 로그로 재보정해야 합니다.
-- **측정 잡음:** 공용 서버의 다른 사용자 작업이 실제로 섞였습니다. `cfg_llm_bf16`(GPU 1) 후반, 06:58:54–07:00:24 UTC에 스택 밖 `python3`(pid 1911417)가 0.88 GiB에서 12.40 GiB까지 늘었고, 직후 AWQ 재시작 로그에서는 17.38 GiB였습니다. 이 프로세스가 SM을 얼마나 썼는지는 NVML 메모리 기록만으로는 알 수 없습니다. 그래서 BF16 기준점(TTFT p95 0.82초, TPOT 61 ms, 달성 97%)이 간섭을 받지 않았다고 배제하지 못합니다. 각 시나리오는 1회라 반복 측정과 신뢰구간이 필요합니다.
+- **측정 잡음:** 공용 서버의 다른 사용자 작업이 실제로 섞였습니다. `cfg_llm_bf16`(GPU 1) 후반, 06:58:54–07:00:24 UTC에 스택 밖 `python3`(pid 1911417)가 0.88 GiB에서 12.40 GiB까지 늘었고, 직후 AWQ 재시작 로그에서는 17.38 GiB였습니다. 이 프로세스가 SM을 얼마나 썼는지는 NVML 메모리 기록만으로는 알 수 없습니다. 그래서 11월 2일 BF16 기준점(TTFT p95 0.82초, TPOT 61 ms, 달성 97%)이 간섭을 받지 않았다고 배제하지 못합니다. 혼합 4단계는 11월 5일 3회로 범위를 적었습니다(§9). AWQ 비교와 그 밖의 시나리오는 1회입니다.
 - **Tracing:** 단계별 시간은 응답과 로그로 수집했습니다. OpenTelemetry로 확장하면 GPU kernel 수준(Nsight)과 연결해 볼 수 있습니다.
 - **Autoscaling:** GPU 1장 전제라 수평 확장 정책(queue 길이 기반 worker 증설, GPU 증설 기준)은 설계만 했습니다.
