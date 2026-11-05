@@ -53,7 +53,7 @@ flowchart LR
 | **Image worker** | Redis에서 작업을 lease와 함께 가져와 SDXL 실행. 같은 해상도 작업 batching, denoising step 사이 GPU 양보, OOM guard | `mmserve/image_worker/` |
 | **Redis** | Job queue(list) + lease(zset) + DLQ, runtime config(hash), throttle 신호 | `redis:7.2` |
 | **GPU exporter** | NVML로 SM 사용률, 메모리(프로세스별), 전력, 클럭, throttle reason 수집 | `mmserve/gpu_exporter/` |
-| **Prometheus / Grafana** | 2초 간격 수집, alert rule 10종, 대시보드 14 패널 | `configs/prometheus`, `configs/grafana` |
+| **Prometheus / Grafana** | 2초 간격 수집, alert rule 11종, 대시보드 14 패널 | `configs/prometheus`, `configs/grafana` |
 | **Benchmark harness** | open-loop 부하 생성, metric 샘플링, 시나리오 자동 실행, 장애 주입, 분석·그래프 | `bench/` |
 | **Supervisor** (Docker 없는 환경용) | 시작 순서·health gating·restart policy·로그·제어 API(kill/restart) | `mmserve/ops/supervisor.py` |
 
@@ -100,7 +100,7 @@ client ─GET /v1/jobs/{id}─► 상태, 단계별 시간
 세 모델이 하나의 GPU에 올라가므로 **메모리(VRAM)**와 **연산 시간(SM)** 두 자원이 모두 경합합니다.
 
 ### 4.1 VRAM 예산 (정적 분할)
-vLLM은 시작할 때 `gpu_memory_utilization × 전체 VRAM`을 미리 잡고(weights + KV cache) 나머지 프로세스와 나누지 않습니다. 기본값 0.90을 그대로 쓰면 다른 모델이 올라갈 자리가 없습니다(장애 시나리오 `fault_vram_overcommit`).
+vLLM은 시작할 때 `gpu_memory_utilization × 전체 VRAM`을 미리 잡고(weights + KV cache) 나머지 프로세스와 나누지 않습니다. 기본값 0.90을 그대로 쓰면 다른 모델이 올라갈 자리가 없습니다(장애 시나리오 `fault_vram_overcommit`). 같은 카드에서는 이웃 프로세스 점유와 LLM 예산을 더해도 전체 VRAM 안에 들어가야 합니다. 2026-11-02에 예산 0.60(28.52 GiB)은 이웃 21.3 GiB와 더하면 47.53 GiB를 넘어, KV 할당 478 MiB에서 OOM이 났습니다. 같은 날 GPU 1에서는 스택 밖 `python3`가 약 17 GiB까지 커진 뒤 예산 0.45(21.39 GiB)가 들어가지 못했습니다. supervisor의 `start_refused`는 시작 직전 한 시점만 보므로, 그 시점의 여유가 예산을 넘으면 통과하고, 로딩 중 점유 증가는 재시작 상한과 `ForeignGPUProcess`가 맡습니다.
 
 | 항목 | 예산 (A6000 48 GB) | 근거 |
 |---|---|---|
@@ -133,7 +133,7 @@ trade-off(interactive SLO ↑, 이미지 처리량·지연 ↓)는 `mix_opt2_int
 | Metric | Prometheus (2초), 실험 시에는 harness가 직접 1초 샘플링(`metrics.csv`) | `gw_llm_ttft_seconds`, `vllm:num_requests_waiting`, `vllm:gpu_cache_usage_perc`, `vision_queue_wait_seconds`, `vision_batch_size`, `image_yield_seconds_total`, `gw_image_oldest_queued_age_seconds`, `gpu_process_memory_bytes` |
 | Log | 모든 서비스가 JSON Lines로 기록(`ts, service, level, event, request_id/job_id`) | `request_done`, `job_enqueued`, `batch_done`, `pressure_change`, `lease_expired`, `cuda_oom`, `circuit_opened` |
 | Trace (경량) | request_id를 gateway→backend 헤더로 전달, 응답에 단계별 시간 포함 | vision `queue_ms/infer_ms`, image `queue_wait_s/infer_s/yield_s` |
-| Alert | `configs/prometheus/alerts.yml` | ImageWorkerDown, ImageDeadLetters, LLMCircuitOpen, LLMTTFTSLOBurn, GPUMemoryNearlyFull 등 10종 |
+| Alert | `configs/prometheus/alerts.yml` | ImageWorkerDown, ImageDeadLetters, LLMCircuitOpen, LLMTTFTSLOBurn, GPUMemoryNearlyFull, ForeignGPUProcess 등 11종 |
 
 OpenTelemetry tracing은 붙이지 않았습니다. 서비스가 3단계(client → gateway → backend)로 얕아서 응답에 담는 단계별 시간과 request_id 로그로 병목을 충분히 분해할 수 있다고 판단했습니다(한계와 개선 방향은 Technical Report에 정리).
 

@@ -7,6 +7,7 @@
 
 | 문서 | 내용 |
 |---|---|
+| [과제 정리](docs/OVERVIEW.md) | 개요, 목적, 목표, 방법, 결과, 달성 여부 |
 | [Executive Summary](docs/EXECUTIVE_SUMMARY.md) | 1~2쪽 요약 (비기술 이해관계자용) |
 | [Technical Report](docs/TECHNICAL_REPORT.md) | 문제 정의 → baseline → SLO → 경합 → 병목 분석 → 가설 검증 → 최적화 → trade-off → 장애 대응 → 한계 |
 | [System Architecture](docs/ARCHITECTURE.md) | 구성요소, 요청·데이터 흐름, Queue/Worker/Monitoring 구조, 설계 결정 |
@@ -30,7 +31,7 @@
 - **interactive-first GPU 스케줄링:** LLM이나 vision이 바쁠 때 이미지 생성이 denoising step 사이에서 GPU를 양보
 - **Job queue 장애 대응:** lease와 reaper로 작업 유실을 막고, poison job은 DLQ로 보냄
 - **OOM guard:** OOM이 나면 batch를 나눠 재시도
-- **모니터링:** Prometheus 지표 수집과 alert 10종, Grafana 대시보드, NVML GPU exporter
+- **모니터링:** Prometheus 지표 수집과 alert 11종, Grafana 대시보드, NVML GPU exporter
 - **설정 변경:** 정책은 재시작 없이 바꿀 수 있는 runtime config로 관리
 
 ## Quick start
@@ -50,10 +51,12 @@ curl -sN localhost:8080/v1/llm/chat -H 'content-type: application/json' \
 make bench OUT=runs/a6000-full ARGS=--with-optional
 ```
 
-GPU가 없어도 CPU mock 스택으로 전체 파이프라인(부하 → 경합 → 최적화 → 장애 주입 → 분석)을 돌려볼 수 있습니다. CI에서도 같은 방식으로 실행합니다.
+GPU가 없어도 CPU mock 스택으로 전체 파이프라인(부하 → 경합 → 최적화 → 장애 주입 → 분석)을 돌려볼 수 있습니다. CI에서도 같은 방식으로 실행합니다. 단위 테스트는 `make test`입니다.
 ```bash
 pip install -r requirements-dev.txt && make mock-up && make mock-bench
 ```
+
+A6000 숫자(`results/a6000-full/`)는 Docker 없이 native supervisor(`make native-up`)로 측정했습니다.
 
 ## API
 
@@ -82,7 +85,7 @@ bench/                   실험 harness: loadgen(open-loop), sampler, suite, run
 configs/                 Prometheus/alert rules, Grafana dashboard, native stack 정의
 docker/, docker-compose*.yml
 docs/                    보고서와 설계 문서
-results/                 제출용 실험 결과 (A6000)
+results/                 제출용 실험 결과 (A6000, CPU mock)
 tests/                   unit tests (job queue, circuit breaker, config, stats)
 ```
 

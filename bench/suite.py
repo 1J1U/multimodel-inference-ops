@@ -100,25 +100,9 @@ def build(sweeps: dict | None = None) -> list[dict]:
     S.append(_sc("overload_admission", "overload", "same load, gateway admission limits (429 when full)", over,
                  config={"gw.llm_max_inflight": "conc.llm", "gw.vision_max_inflight": "conc.vision"},
                  duration=90, hypothesis="H3: bounding in-flight work keeps admitted-request latency within SLO."))
-    # ---------------------------------------------------------------- 5. configuration / model version
-    long_llm = {"llm": {"rate": 3.0, "params": {"prompt_tokens": 3000, "max_tokens": 256}}}
-    for gmu in ("0.40", "0.50", "0.60"):
-        S.append(_sc(f"cfg_gmu_{gmu}", "config", f"vLLM gpu_memory_utilization={gmu}, long prompts (3k in / 256 out)",
-                     long_llm, env={"llm": {"VLLM_GPU_UTIL": gmu}}, duration=90,
-                     hypothesis="H4: KV-cache budget bounds concurrent sequences; too small -> waiting queue & TTFT, "
-                                "too large -> no VRAM headroom for the other workloads."))
-    S.append(_sc("cfg_llm_bf16", "config", "LLM BF16 at 0.8x capacity (reference for AWQ)",
-                 {"llm": {"rate": "0.8*cap.llm", "params": LLM_P}}, duration=90))
-    S.append(_sc("cfg_llm_awq", "config", "LLM AWQ-INT4 (Qwen2.5-7B-Instruct-AWQ) at the same load",
-                 {"llm": {"rate": "0.8*cap.llm", "params": LLM_P}}, duration=90,
-                 env={"llm": {"LLM_MODEL": "Qwen/Qwen2.5-7B-Instruct-AWQ"}},
-                 hypothesis="H5: at the same gpu_memory_utilization vLLM still reserves the same VRAM - AWQ turns "
-                            "the ~10 GB of saved weights into extra KV cache, not into free memory."))
-    S.append(_sc("cfg_llm_awq_lowmem", "config", "LLM AWQ with gpu_memory_utilization=0.25 (budget cut by ~10 GB)",
-                 {"llm": {"rate": "0.8*cap.llm", "params": LLM_P}}, duration=90,
-                 env={"llm": {"LLM_MODEL": "Qwen/Qwen2.5-7B-Instruct-AWQ", "VLLM_GPU_UTIL": "0.25"}},
-                 hypothesis="H5b: to actually free VRAM for co-located models, lower the budget together with AWQ."))
-    # ---------------------------------------------------------------- 6. faults
+    # Faults that do not restart vLLM run before the config block. The cfg_* scenarios
+    # restart vLLM (gpu_memory_utilization / AWQ), which is where the A6000 suite died.
+    # ---------------------------------------------------------------- 5. faults that keep the LLM process up
     light = {"llm": {"rate": "0.3*cap.llm", "params": LLM_P}, "vision": {"rate": "0.3*cap.vision"},
              "image": {"rate": "0.6*cap.image", "params": IMG_P}}
     S.append(_sc("fault_image_worker_crash", "fault", "SIGKILL the image worker at t=40s under load", light,
@@ -138,6 +122,26 @@ def build(sweeps: dict | None = None) -> list[dict]:
                  config={**VISION_BATCHING, **GUARDS, "image.max_batch": 4, "gw.max_image_pixels": 2048 * 2048,
                          "image.vae_tiling": 0}, duration=120,
                  hypothesis="Defense in depth: even if an oversized batch reaches the GPU, the worker survives."))
+    # ---------------------------------------------------------------- 6. configuration / model version
+    long_llm = {"llm": {"rate": 3.0, "params": {"prompt_tokens": 3000, "max_tokens": 256}}}
+    for gmu in ("0.40", "0.50", "0.60"):
+        S.append(_sc(f"cfg_gmu_{gmu}", "config", f"vLLM gpu_memory_utilization={gmu}, long prompts (3k in / 256 out)",
+                     long_llm, env={"llm": {"VLLM_GPU_UTIL": gmu}}, duration=90,
+                     hypothesis="H4: KV-cache budget bounds concurrent sequences; too small -> waiting queue & TTFT, "
+                                "too large -> no VRAM headroom for the other workloads."))
+    S.append(_sc("cfg_llm_bf16", "config", "LLM BF16 at 0.8x capacity (reference for AWQ)",
+                 {"llm": {"rate": "0.8*cap.llm", "params": LLM_P}}, duration=90))
+    S.append(_sc("cfg_llm_awq", "config", "LLM AWQ-INT4 (Qwen2.5-7B-Instruct-AWQ) at the same load",
+                 {"llm": {"rate": "0.8*cap.llm", "params": LLM_P}}, duration=90,
+                 env={"llm": {"LLM_MODEL": "Qwen/Qwen2.5-7B-Instruct-AWQ"}},
+                 hypothesis="H5: at the same gpu_memory_utilization vLLM still reserves the same VRAM - AWQ turns "
+                            "the ~10 GB of saved weights into extra KV cache, not into free memory."))
+    S.append(_sc("cfg_llm_awq_lowmem", "config", "LLM AWQ with gpu_memory_utilization=0.25 (budget cut by ~10 GB)",
+                 {"llm": {"rate": "0.8*cap.llm", "params": LLM_P}}, duration=90,
+                 env={"llm": {"LLM_MODEL": "Qwen/Qwen2.5-7B-Instruct-AWQ", "VLLM_GPU_UTIL": "0.25"}},
+                 hypothesis="H5b: to actually free VRAM for co-located models, lower the budget together with AWQ."))
+    # These two restart or stop vLLM, so they stay after the config block.
+    # ---------------------------------------------------------------- 7. faults that touch the LLM process
     S.append(_sc("fault_llm_outage", "fault", "stop the LLM server for 30 s at t=20s", light,
                  config={**VISION_BATCHING, **GUARDS}, duration=120,
                  faults=[[20, "stop", "llm"], [50, "start", "llm"]],

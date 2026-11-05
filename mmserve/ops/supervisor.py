@@ -37,6 +37,35 @@ def expand(s: str, env: dict[str, str]) -> str:
     return _VAR.sub(lambda m: env.get(m.group(1), m.group(2) if m.group(2) is not None else ""), s)
 
 
+class StartRefused(Exception):
+    def __init__(self, info: dict[str, Any]):
+        self.info = info
+        super().__init__(info.get("reason", "start refused"))
+
+
+def gpu_util_from_argv(argv: list[str]) -> float | None:
+    for i, arg in enumerate(argv):
+        if arg == "--gpu-memory-utilization" and i + 1 < len(argv):
+            return float(argv[i + 1])
+        if arg.startswith("--gpu-memory-utilization="):
+            return float(arg.split("=", 1)[1])
+    return None
+
+
+def query_gpu_mib(index: str) -> tuple[float, float] | None:
+    """Return (free MiB, total MiB) for one GPU, or None if nvidia-smi cannot answer."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", f"--id={index}", "--query-gpu=memory.free,memory.total",
+             "--format=csv,noheader,nounits"],
+            text=True, timeout=5,
+        )
+        free_s, total_s = (p.strip() for p in out.strip().splitlines()[0].split(","))
+        return float(free_s), float(total_s)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
 @dataclass
 class Service:
     name: str
@@ -54,6 +83,10 @@ class Service:
     log_path: Path | None = None
     _backoff: float = 1.0
     _restart_at: float | None = None  # pending restart-policy restart (scheduled, never slept on under the lock)
+    healthy_once: bool = False
+    gave_up: bool = False
+    max_restarts: int = 8
+    _health_probe_at: float = 0.0
 
     def full_env(self) -> dict[str, str]:
         base = dict(os.environ)
@@ -65,7 +98,34 @@ class Service:
         env.setdefault("SERVICE_NAME", self.name)
         return env
 
+    def vram_block(self) -> dict[str, Any] | None:
+        """Refuse a vLLM start whose budget cannot fit in currently free VRAM.
+
+        vLLM reserves ``gpu_memory_utilization × total``, not a share of what is free.
+        The check sees one instant. The 0.60 budget fails it before the first spawn.
+        A neighbor that grows while vLLM is loading can still pass and then OOM;
+        the restart cap and ``ForeignGPUProcess`` cover that case.
+        """
+        env = self.full_env()
+        argv = shlex.split(expand(self.cmd, env))
+        util = gpu_util_from_argv(argv)
+        if util is None:
+            return None
+        index = (env.get("CUDA_VISIBLE_DEVICES") or "0").split(",")[0].strip() or "0"
+        measured = query_gpu_mib(index)
+        if measured is None:
+            return None
+        free, total = measured
+        need = util * total
+        if free >= need:
+            return None
+        return {"reason": "free VRAM below vLLM budget", "gpu": index, "gpu_util": util,
+                "free_mib": round(free, 1), "need_mib": round(need, 1), "total_mib": round(total, 1)}
+
     def start(self) -> None:
+        block = self.vram_block()
+        if block:
+            raise StartRefused(block)
         env = self.full_env()
         argv = shlex.split(expand(self.cmd, env))
         assert self.log_path is not None
@@ -73,6 +133,9 @@ class Service:
         self.proc = subprocess.Popen(argv, env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         self.started_at = time.time()
         self.stopped_by_user = False
+        self.healthy_once = False
+        self.gave_up = False
+        self._health_probe_at = 0.0
         self._restart_at = None
 
     def alive(self) -> bool:
@@ -142,6 +205,7 @@ class Supervisor:
             if not svc.alive():
                 return False
             if svc.healthy():
+                svc.healthy_once = True
                 return True
             time.sleep(0.5)
         return False
@@ -149,8 +213,12 @@ class Supervisor:
     def up(self) -> None:
         for name in self.order:
             svc = self.services[name]
-            with self.lock:
-                svc.start()
+            try:
+                with self.lock:
+                    svc.start()
+            except StartRefused as exc:
+                self.event("start_refused", service=name, **exc.info)
+                raise SystemExit(f"service {name} not started: {exc.info}") from exc
             self.event("start", service=name, pid=svc.proc.pid)
             ok = self.wait_healthy(svc)
             self.event("healthy" if ok else "unhealthy", service=name, after_s=round(time.time() - svc.started_at, 1))
@@ -164,27 +232,55 @@ class Supervisor:
         control API (stop/start/restart) is never blocked and never races a pending policy restart.
         """
         while True:
-            with self.lock:
-                now = time.time()
-                for svc in self.services.values():
-                    if svc.proc is None or svc.alive() or svc.stopped_by_user:
-                        svc._restart_at = None if svc.stopped_by_user else svc._restart_at
-                        continue
-                    code = svc.proc.returncode
-                    if svc.restart == "no" or (svc.restart == "on-failure" and code == 0):
-                        continue
-                    if svc._restart_at is None:
-                        svc.last_exit = code
-                        if now - svc.started_at > 30:
-                            svc._backoff = 1.0  # it ran fine for a while: reset back-off
-                        svc._restart_at = now + svc._backoff
-                        self.event("exited", service=svc.name, code=code, restart_in_s=svc._backoff)
-                        svc._backoff = min(svc._backoff * 2, 15.0)
-                    elif now >= svc._restart_at:
-                        svc.restarts += 1
-                        svc.start()
-                        self.event("restarted", service=svc.name, pid=svc.proc.pid, restarts=svc.restarts)
+            self.tick()
             time.sleep(0.2)
+
+    def tick(self, now: float | None = None) -> None:
+        probe: list[Service] = []
+        with self.lock:
+            now = time.time() if now is None else now
+            for svc in self.services.values():
+                if svc.gave_up or svc.stopped_by_user:
+                    continue
+                if svc.proc is None or svc.alive():
+                    if (
+                        svc.alive()
+                        and not svc.healthy_once
+                        and now - svc._health_probe_at >= 2.0
+                    ):
+                        svc._health_probe_at = now
+                        probe.append(svc)
+                    continue
+                code = svc.proc.returncode
+                if svc.restart == "no" or (svc.restart == "on-failure" and code == 0):
+                    continue
+                if svc._restart_at is None:
+                    svc.last_exit = code
+                    # Only a process that passed its health check counts as a stable run.
+                    # A slow crash during startup (vLLM OOM while allocating KV) used to
+                    # reset the back-off because uptime exceeded 30 s.
+                    if svc.healthy_once and now - svc.started_at > 30:
+                        svc._backoff = 1.0
+                    svc._restart_at = now + svc._backoff
+                    self.event("exited", service=svc.name, code=code, restart_in_s=svc._backoff)
+                    svc._backoff = min(svc._backoff * 2, 15.0)
+                elif now >= svc._restart_at:
+                    if svc.restarts >= svc.max_restarts:
+                        svc.gave_up = True
+                        self.event("restart_gave_up", service=svc.name, restarts=svc.restarts, code=code)
+                        continue
+                    try:
+                        svc.start()
+                    except StartRefused as exc:
+                        svc.gave_up = True
+                        self.event("start_refused", service=svc.name, **exc.info)
+                        continue
+                    svc.restarts += 1
+                    self.event("restarted", service=svc.name, pid=svc.proc.pid, restarts=svc.restarts)
+        for svc in probe:
+            if svc.healthy():
+                with self.lock:
+                    svc.healthy_once = True
 
     def down(self) -> None:
         for name in reversed(self.order):
@@ -236,9 +332,13 @@ def build_api(sup: Supervisor) -> FastAPI:
     @api.post("/services/{name}/start")
     def start(name: str) -> dict:
         svc = get(name)
-        with sup.lock:
-            if not svc.alive():
-                svc.start()
+        try:
+            with sup.lock:
+                if not svc.alive():
+                    svc.start()
+        except StartRefused as exc:
+            sup.event("start_refused", service=name, **exc.info)
+            raise HTTPException(status_code=409, detail=exc.info) from exc
         sup.event("start", service=name, pid=svc.proc.pid)
         return {"healthy": sup.wait_healthy(svc), **svc.status()}
 
@@ -254,7 +354,11 @@ def build_api(sup: Supervisor) -> FastAPI:
                 svc.overrides = {k: str(v) for k, v in body["env"].items()}
             if svc.alive():  # defensive: never run two copies
                 svc.stop(timeout=5)
-            svc.start()
+            try:
+                svc.start()
+            except StartRefused as exc:
+                sup.event("start_refused", service=name, **exc.info)
+                raise HTTPException(status_code=409, detail=exc.info) from exc
         sup.event("restart_requested", service=name, overrides=svc.overrides)
         ok = sup.wait_healthy(svc)
         sup.event("healthy" if ok else "unhealthy", service=name, after_s=round(time.time() - svc.started_at, 1))

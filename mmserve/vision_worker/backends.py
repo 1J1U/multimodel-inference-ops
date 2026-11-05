@@ -32,7 +32,9 @@ class TorchvisionDetector(VisionBackend):
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = False  # variable batch sizes -> avoid re-tuning stalls
         builder = getattr(detection, model_name)
-        weights_enum = detection.get_model_weights(model_name)
+        # weights_enum = detection.get_model_weights(model_name)  # torchvision 0.20 moved this off detection
+        from torchvision.models import get_model_weights
+        weights_enum = get_model_weights(model_name)
         self.weights = weights_enum.DEFAULT
         self.categories = self.weights.meta["categories"]
         self.model = builder(weights=self.weights, min_size=min_size, max_size=min_size,

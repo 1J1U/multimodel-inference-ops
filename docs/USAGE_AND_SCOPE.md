@@ -49,15 +49,30 @@
 |---|---|
 | Anthropic Claude (AI coding assistant) | 지원자가 정한 요구사항과 설계 방향에 따라 서비스 코드, 실험 harness, 설정 파일, 테스트, 문서의 **초안 작성**. 코드 리뷰, 오류 원인 분석 보조, 실험 결과 표와 그래프 생성 코드 작성 |
 
-## 6. 지원자가 직접 수행한 부분
+## 6. 이 저장소에서 구현한 범위
 
-<!-- TODO(지원자): 실제로 직접 한 일에 맞게 이 표를 확인·수정하세요. 면접에서 근거를 들어 설명할 수 있는 항목만 남기세요. -->
+위 5절의 AI 도구가 초안을 썼습니다. 아래는 그 초안이 들어 있는 구현 범위입니다. 모델 가중치, vLLM, PyTorch, Redis, Prometheus, Grafana는 외부 구성요소이고 이 저장소의 코드가 아닙니다.
 
-| 영역 | 직접 수행한 내용 |
+| 영역 | 이 저장소의 코드 |
 |---|---|
-| 문제 정의와 설계 결정 | workload 조합 선택(LLM + GenAI + CV, 콘텐츠 제작 시나리오), GPU 1장 공유 구조, 비동기 Job과 동기 처리의 구분, interactive-first 정책 채택 |
-| 실험 환경 | 연구실 A6000 서버 구성(driver/컨테이너 점검, 모델 다운로드), 스택 기동과 디버깅 |
-| 실험 수행 | 전체 실험 suite를 A6000에서 실행하고, 결과를 검토해 필요한 시나리오를 재실행 |
-| 분석과 결론 | 측정 결과 해석, 가설 채택과 기각 판단, trade-off 정리, 보고서 최종 검토 및 수정 |
-| 코드 검증과 수정 | TODO: 직접 수정한 파일과 내용 (예: 실서버에서 발견한 문제 수정, 파라미터 조정) |
-| 연구 경험 활용 | KV cache 메모리 모델(토큰당 57 KB), vLLM 메모리 예산 설정과 해석 (KV cache 압축 연구 경험 기반) |
+| Gateway | admission(429), 입력 검증, circuit breaker, pressure loop, lease reaper. `mmserve/gateway/` |
+| 이미지 작업 | Redis + Lua 작업 큐, step 단위 GPU 양보, OOM 시 batch 분할. `mmserve/common/jobqueue.py`, `mmserve/image_worker/` |
+| 영상 분석 | 동적 micro-batch. `mmserve/vision_worker/` |
+| 실험 | open-loop 부하, SLO, 용량(knee), 시나리오 suite, 표·그래프 생성. `bench/` |
+| 기동 | Docker Compose와, Docker 없이 쓰는 process supervisor. `docker-compose.yml`, `mmserve/ops/supervisor.py` |
+| 관측 | Prometheus alert, Grafana dashboard, NVML exporter. `configs/` |
+| 2026-11-02 실행에서 고친 것 | `mmserve/vision_worker/backends.py`: torchvision 0.20에서 `detection.get_model_weights`가 빠져 비전 worker가 죽어서, `torchvision.models.get_model_weights`로 바꿈. Redis는 conda 기본 5.0.3이 `HELLO`와 `LMOVE`를 못 해 헬스체크가 600초 동안 실패해서, 실행 스크립트에서 `redis-server` 7.2.8로 고정 |
+| 2026-11-02 측정 | baseline, 혼합 부하 4단계, overload 2개, `gpu_memory_utilization` 0.40/0.50, BF16 기준점. 0.60은 예산 과할당으로 기동 OOM 28회. AWQ는 스택 밖 프로세스가 약 17 GiB를 잡아 기동 OOM 26회이고 비교는 미측정. 이미지 장애 4종의 A6000 숫자는 11월 5일. LLM 중단과 예산 0.90 주입은 CPU mock `results/mock-final` |
+| 2026-11-05 측정 | GPU 2에서 `fault_image_worker_crash`, `fault_oom_unguarded`, `fault_oom_guarded`, `fault_oom_worker_guard`. 유실 0. vLLM은 재시작하지 않음. `fault_llm_outage`와 인위적 `fault_vram_overcommit`은 아직 없음 |
+| 2026-11-05 supervisor | 기동 중 OOM처럼 health를 통과하지 못한 종료는 backoff를 1초로 되돌리지 않음. 재시작은 8회에서 `restart_gave_up`. vLLM `start()` 전에 `nvidia-smi` 여유와 `gpu_memory_utilization × 총량`을 비교하고, 부족하면 띄우지 않고 `start_refused`. 이 검사는 시작 직전 한 시점만 봅니다. `mmserve/ops/supervisor.py`. `ForeignGPUProcess` alert는 `configs/prometheus/alerts.yml` |
+
+## 7. 지원자가 직접 한 일
+
+5절의 AI 도구가 초안과 이어진 수정을 작성했습니다. 아래는 로그와 측정 범위를 보고 지원자가 판단해 반영한 항목입니다.
+
+| 항목 | 내용 |
+|---|---|
+| 외부 프로세스 추적 | `llm.log`의 기동 OOM을 두 건으로 구분. 0.60(28회)은 예산이 이웃 점유와 더하면 카드보다 큼. AWQ(26회)는 스택 밖 pid 1911417(`python3`)의 GPU 점유. H5는 환경 문제로 미검증 |
+| suite 순서 | vLLM을 재시작하지 않는 장애 4종을 config 재시작보다 앞에 둠. `bench/suite.py` |
+| 재시작 상한 | health를 통과하기 전에는 backoff를 1초로 되돌리지 않음. 8회에서 `restart_gave_up` |
+| 기동 전 VRAM 검사 | `start()` 직전 여유와 예산을 비교해 `start_refused`. 0.60은 첫 시도 전에 걸림. AWQ는 요청 시점 점유가 기록에 없어, 늦어도 두 번째 시도 전에 걸림. 로딩 중 점유 증가는 재시작 상한과 `ForeignGPUProcess`가 맡음 |

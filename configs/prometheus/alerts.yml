@@ -48,3 +48,12 @@ groups:
         for: 30s
         labels: {severity: warning}
         annotations: {summary: "GPU memory > 97 % (OOM risk for the next large request)"}
+      # Our vLLM engine is labeled python3.11, so it is excluded on purpose.
+      # A foreign process that is also named python3.11 is not distinguishable here;
+      # that needs the exporter to compare pids with the supervisor.
+      - alert: ForeignGPUProcess
+        expr: max by (gpu, pid, process) (gpu_process_memory_bytes{process!~"python3.11|vision_worker|image_worker"}) > 512 * 1024 * 1024
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "스택 밖 프로세스 {{ $labels.process }}(pid {{ $labels.pid }})가 GPU {{ $labels.gpu }}에서 512 MiB 이상 사용"
