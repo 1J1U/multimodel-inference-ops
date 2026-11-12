@@ -1,6 +1,6 @@
 """Image-generation worker: pulls jobs from the Redis queue and runs SDXL.
 
-Design points (see docs/architecture.md):
+Design points (see docs/ARCHITECTURE.md):
 * at-least-once: jobs are claimed with a lease; a heartbeat thread extends it
   while we run. If this process dies, the gateway's reaper re-queues the job.
 * batching: up to ``image.max_batch`` jobs with identical shape run together.

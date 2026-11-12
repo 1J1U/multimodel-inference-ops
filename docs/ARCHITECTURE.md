@@ -1,41 +1,24 @@
 # System Architecture
 
-> 서로 다른 세 AI workload(LLM, Generative AI, Computer Vision)를 **GPU 1장(RTX A6000 48 GB)** 위에서 함께 서비스하는 추론 운영 환경입니다.
-> 이 문서는 구성요소, 요청·데이터 흐름, Queue/Worker/Monitoring 구조와 설계 결정의 근거를 설명합니다.
+LLM, 이미지 생성, 객체 탐지 세 workload를 GPU 한 장(RTX A6000 48 GB)에서 함께 서비스하는 구조입니다. 구성요소, 요청과 데이터 흐름, Queue/Worker/Monitoring 구조, 설계 결정의 근거를 설명합니다.
 
 ![architecture](img/architecture.png)
-
-<details><summary>Mermaid 원본 (GitHub에서 바로 렌더링)</summary>
-
-```mermaid
-flowchart LR
-  C["Clients (bench.loadgen)"] -->|"/v1/llm/chat (SSE)"| GW
-  C -->|"/v1/vision/detect"| GW
-  C -->|"/v1/image/generate → 202"| GW
-  GW["Gateway (FastAPI)"] -->|"token stream"| LLM["vLLM · Qwen2.5-7B-Instruct"]
-  GW -->|HTTP| VIS["Vision worker · Faster R-CNN"]
-  GW -->|enqueue| R[("Redis: queue · leases · config · throttle")]
-  R -->|"claim + lease"| IMG["Image worker · SDXL 1.0"]
-  IMG -->|"heartbeat · complete/fail"| R
-  EXP["GPU exporter (NVML)"] --> P["Prometheus + alerts"] --> G["Grafana"]
-```
-</details>
 
 ---
 
 ## 1. Workload 특성과 그에 맞춘 처리 방식
 
-설계의 출발점은 세 workload의 **특성이 서로 정반대**라는 점입니다. 같은 GPU를 쓰지만 같은 방식으로 다루면 안 됩니다.
+세 workload는 같은 GPU를 쓰지만 특성이 크게 다릅니다. 그래서 처리 방식을 각각 다르게 두었습니다.
 
 | | LLM (chat) | Generative AI (text-to-image) | Computer Vision (detection) |
 |---|---|---|---|
 | 모델 | Qwen2.5-7B-Instruct (BF16, 15.2 GB) | SDXL 1.0 base (fp16, ~7 GB) | Faster R-CNN R50-FPN v2 (COCO, ~0.2 GB) |
-| 요청 1건 처리 시간 | 수 초 (토큰 단위로 스트리밍) | 수 초, 20 denoising step (768², A6000 기준 예상) | 수십 ms |
-| 사용자 체감 지표 | **TTFT**(첫 토큰), **TPOT**(토큰 간격) | 작업 완료 시간 (수십 초까지 허용) | end-to-end latency (p95 수백 ms 이내) |
-| GPU 병목 | decode는 **memory-bandwidth bound**, prefill은 compute bound | **compute bound** (UNet), 해상도에 비례하는 activation 메모리 | 작은 kernel 다수, launch overhead 비중 큼 |
-| VRAM | weights + **KV cache**(동시 시퀀스 수와 길이에 비례) | weights + activation(해상도 x batch), VAE decode에서 피크 | 작음 |
+| 요청 1건 처리 시간 | 수 초 (토큰 단위로 스트리밍) | 수 초, 20 denoising step (768² 기준) | 수십 ms |
+| 사용자 체감 지표 | TTFT(첫 토큰), TPOT(토큰 간격) | 작업 완료 시간 (수십 초까지 허용) | end-to-end latency (p95 수백 ms 이내) |
+| GPU 병목 | decode는 memory-bandwidth bound, prefill은 compute bound | compute bound (UNet), 해상도에 비례하는 activation 메모리 | 작은 kernel 다수, launch overhead 비중 큼 |
+| VRAM | weights + KV cache(동시 시퀀스 수와 길이에 비례) | weights + activation(해상도 x batch), VAE decode에서 피크 | 작음 |
 | 트래픽 형태 | 대화형, 동시 요청 다수 | 버스트성 배치 작업 (스토리보드 수십 장 등) | 고빈도 (프레임 분석) |
-| **처리 방식** | 동기 + **SSE 스트리밍**, vLLM continuous batching | **비동기 Job Queue** (202 + job_id + 폴링) | 동기 + **dynamic micro-batching** |
+| 처리 방식 | 동기 + SSE 스트리밍, vLLM continuous batching | 비동기 Job Queue (202 + job_id + 폴링) | 동기 + dynamic micro-batching |
 
 - LLM은 사람이 화면을 보며 기다리므로 첫 토큰까지의 시간이 가장 중요하고, 응답을 스트리밍합니다.
 - 이미지 생성은 수 초~수십 초 걸리는 작업이므로 HTTP 연결을 붙잡지 않고 Queue에 넣습니다. 버스트를 흡수하고 실패 시 재시도할 수 있습니다.
@@ -55,7 +38,7 @@ flowchart LR
 | **GPU exporter** | NVML로 SM 사용률, 메모리(프로세스별), 전력, 클럭, throttle reason 수집 | `mmserve/gpu_exporter/` |
 | **Prometheus / Grafana** | 2초 간격 수집, alert rule 11종, 대시보드 14 패널 | `configs/prometheus`, `configs/grafana` |
 | **Benchmark harness** | open-loop 부하 생성, metric 샘플링, 시나리오 자동 실행, 장애 주입, 분석·그래프 | `bench/` |
-| **Supervisor** (Docker 없는 환경용) | 시작 순서·health gating·restart policy·로그·제어 API(kill/restart) | `mmserve/ops/supervisor.py` |
+| **Supervisor** (Docker 없는 환경용) | 시작 순서, health gating, restart policy(backoff, 8회 상한), 기동 전 VRAM 검사, 로그, 제어 API(kill/restart) | `mmserve/ops/supervisor.py` |
 
 ## 3. 요청·데이터 흐름
 
@@ -86,7 +69,7 @@ image worker: claim(Lua: LMOVE queue→processing + ZADD lease) → 같은 shape
               → complete(결과 경로, queue_wait_s, infer_s, yield_s) / fail(retryable?)
 client ─GET /v1/jobs/{id}─► 상태, 단계별 시간
 ```
-**전달 보장: at-least-once.**
+전달 보장: at-least-once.
 
 | 상황 | 처리 |
 |---|---|
@@ -97,25 +80,25 @@ client ─GET /v1/jobs/{id}─► 상태, 단계별 시간
 
 ## 4. GPU 공유와 스케줄링
 
-세 모델이 하나의 GPU에 올라가므로 **메모리(VRAM)**와 **연산 시간(SM)** 두 자원이 모두 경합합니다.
+세 모델이 하나의 GPU에 올라가므로 메모리(VRAM)와 연산 시간(SM) 두 자원이 모두 경합합니다.
 
 ### 4.1 VRAM 예산 (정적 분할)
-vLLM은 시작할 때 `gpu_memory_utilization × 전체 VRAM`을 미리 잡고(weights + KV cache) 나머지 프로세스와 나누지 않습니다. 기본값 0.90을 그대로 쓰면 다른 모델이 올라갈 자리가 없습니다(장애 시나리오 `fault_vram_overcommit`). 같은 카드에서는 이웃 프로세스 점유와 LLM 예산을 더해도 전체 VRAM 안에 들어가야 합니다. 2026-11-02에 예산 0.60(28.52 GiB)은 이웃 21.3 GiB와 더하면 47.53 GiB를 넘어, KV 할당 478 MiB에서 OOM이 났습니다. 같은 날 GPU 1에서는 스택 밖 `python3`가 약 17 GiB까지 커진 뒤 예산 0.45(21.39 GiB)가 들어가지 못했습니다. supervisor의 `start_refused`는 시작 직전 한 시점만 보므로, 그 시점의 여유가 예산을 넘으면 통과하고, 로딩 중 점유 증가는 재시작 상한과 `ForeignGPUProcess`가 맡습니다.
+vLLM은 시작할 때 `gpu_memory_utilization × 전체 VRAM`을 미리 잡고(weights + KV cache) 나머지 프로세스와 나누지 않습니다. 기본값 0.90을 그대로 쓰면 다른 모델이 올라갈 자리가 없습니다(장애 시나리오 `fault_vram_overcommit`). 그래서 이웃 프로세스 점유와 LLM 예산의 합이 전체 VRAM 안에 들어오도록 예산을 정합니다. 실제로 11월 2일 실험에서 예산 0.60(28.52 GiB)은 이웃 점유 21.3 GiB와 합쳐 카드 용량을 넘어 기동하지 못했습니다. 이후 supervisor가 vLLM을 띄우기 전에 여유 VRAM을 확인하도록 했습니다(Technical Report §12.3).
 
 | 항목 | 예산 (A6000 48 GB) | 근거 |
 |---|---|---|
-| vLLM (weights 15.2 GB + KV cache) | `0.45 × 48 ≈ 21.6 GB` → KV 약 5 GB ≈ 9만 토큰 | Qwen2.5-7B KV = 2 × 28 layers × 4 KV heads × 128 × 2 B = **57 KB/token** |
+| vLLM (weights 15.2 GB + KV cache) | `0.45 × 48 ≈ 21.6 GB`. 실측 KV 5.88 GiB, 110,160 토큰 | Qwen2.5-7B KV = 2 × 28 layers × 4 KV heads × 128 × 2 B = 57 KB/token |
 | SDXL (fp16) | 7.5 GB + 768² batch 2 activation, VAE decode 피크 | 1024² 이상은 VAE tiling 또는 입력 제한 필요 |
 | Detector | ~1.5 GB | |
 | CUDA context × 3 + 여유 | ~5 GB | |
 
-`cfg_gmu_*` 실험에서 이 값을 바꿔 가며 KV 용량, 대기열, TTFT의 trade-off를 측정합니다.
+`cfg_gmu_*` 실험에서 이 값을 바꿔 가며 KV 용량, 대기열, TTFT가 어떻게 달라지는지 측정했습니다(Technical Report §11).
 
 ### 4.2 SM 시간 (동적 스케줄링: interactive-first)
-GPU는 여러 프로세스의 kernel을 **time-slicing**으로 번갈아 실행합니다. SDXL UNet kernel이 길게 GPU를 점유하면, 그 사이 LLM decode와 vision kernel이 기다리게 되어 interactive 지연이 늘어납니다.
+GPU는 여러 프로세스의 kernel을 time-slicing으로 번갈아 실행합니다. SDXL UNet kernel이 길게 GPU를 점유하면, 그 사이 LLM decode와 vision kernel이 기다리게 되어 interactive 지연이 늘어납니다.
 
 - A6000은 MIG를 지원하지 않습니다. MPS는 host daemon과 root 권한이 필요해 공용 연구실 서버에서 쓰기 어렵습니다.
-- 그래서 **애플리케이션 수준의 협력적 선점(cooperative preemption)**을 구현했습니다.
+- 그래서 애플리케이션 수준에서 worker가 스스로 GPU를 양보하는 방식(cooperative preemption)을 구현했습니다.
 
 | 단계 | 동작 |
 |---|---|
@@ -124,7 +107,7 @@ GPU는 여러 프로세스의 kernel을 **time-slicing**으로 번갈아 실행�
 | ③ step 경계 (image worker) | diffusers `callback_on_step_end`에서 `pause`면 다음 step 전에 GPU를 양보 (step당 최대 0.3초 → 압박이 계속돼도 이미지 GPU 점유율 약 1/3 유지) |
 | ④ 기아 방지 | 대기 시간이 `image.max_defer_s`(20초)를 넘은 작업은 신호와 무관하게 실행. 신호가 3초 이상 갱신되지 않으면(controller 죽음) `run`으로 간주(fail-open) |
 
-trade-off(interactive SLO ↑, 이미지 처리량·지연 ↓)는 `mix_opt2_interactive_first` 실험으로 정량화합니다.
+이 정책의 효과와 대가는 `mix_opt2_interactive_first` 실험으로 측정했습니다(Technical Report §9, §10).
 
 ## 5. Observability
 
@@ -135,7 +118,7 @@ trade-off(interactive SLO ↑, 이미지 처리량·지연 ↓)는 `mix_opt2_int
 | Trace (경량) | request_id를 gateway→backend 헤더로 전달, 응답에 단계별 시간 포함 | vision `queue_ms/infer_ms`, image `queue_wait_s/infer_s/yield_s` |
 | Alert | `configs/prometheus/alerts.yml` | ImageWorkerDown, ImageDeadLetters, LLMCircuitOpen, LLMTTFTSLOBurn, GPUMemoryNearlyFull, ForeignGPUProcess 등 11종 |
 
-OpenTelemetry tracing은 붙이지 않았습니다. 서비스가 3단계(client → gateway → backend)로 얕아서 응답에 담는 단계별 시간과 request_id 로그로 병목을 충분히 분해할 수 있다고 판단했습니다(한계와 개선 방향은 Technical Report에 정리).
+서비스가 client → gateway → backend의 3단계라, 응답에 담는 단계별 시간과 request_id 로그만으로 병목을 나눠 볼 수 있습니다. 그래서 OpenTelemetry는 도입하지 않고 이 방식으로 구성했습니다.
 
 ## 6. 런타임 설정 (재시작 없이 정책 변경)
 
@@ -160,7 +143,7 @@ GPU 모델은 다시 올리는 데 30~90초가 걸리기 때문에, batching·�
 | Native supervisor (GPU) | Docker/NVIDIA Container Toolkit 권한이 없는 공용 서버 | `make native-up` |
 | Mock (CPU) | GPU 없이 전체 파이프라인 검증, CI | `make mock-up` / `docker-compose.mock.yml` |
 
-Kubernetes/k3s는 쓰지 않았습니다. GPU 1장, 노드 1대 환경에서는 scheduler·device plugin·GPU sharing 설정이 늘어나는 대신 얻는 것이 적고, 이 과제의 핵심인 **한 GPU 안에서의 경합 분석**은 Compose로 충분히 재현됩니다. 다만 health/readiness probe, restart policy, 설정의 환경 변수 분리, 이미지 분리는 Kubernetes로 옮기기 쉬운 형태로 맞춰 두었습니다.
+GPU 1장, 노드 1대 환경이라 Docker Compose로 구성했습니다. Kubernetes를 쓰면 scheduler, device plugin, GPU sharing 설정이 늘어나는 데 비해 얻는 것이 적고, 한 GPU 안에서의 경합은 Compose로 충분히 재현됩니다. health/readiness probe, restart policy, 환경 변수로 분리한 설정, 서비스별 이미지는 Kubernetes로 옮기기 쉬운 형태로 맞춰 두었습니다.
 
 ## 8. 주요 설계 결정
 
