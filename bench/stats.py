@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 SLO_DEFAULT = {
-    # see docs/TECHNICAL_REPORT.md section 5 for the rationale of each target
+    # see docs/TECHNICAL_REPORT.md section 3 for the rationale of each target
     "llm": {"ttft_p95_s": 1.0, "tpot_p95_s": 0.10},
     "vision": {"latency_p95_s": 0.25},
     "image": {"latency_p95_s": 30.0},

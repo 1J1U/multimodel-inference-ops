@@ -1,6 +1,6 @@
 # Runbook: A6000 서버에서 실험 재현하기
 
-설치부터 결과 수집까지의 절차입니다. 모든 명령은 repo 루트에서 실행합니다.
+이 문서만 따라 하면 설치부터 결과 수집까지 끝나도록 작성했습니다. 모든 명령은 repo 루트에서 실행합니다.
 
 ## 0. 요구사항
 
@@ -106,12 +106,12 @@ make bench       OUT=runs/a6000-full ARGS=--with-optional   # 1.5~2시간: 제�
 
 부하 수준은 baseline에서 측정한 용량의 배수로 정해집니다(`0.5*cap.llm` 등). 그래서 GPU가 달라도 같은 상대 부하로 비교됩니다.
 
-## 5. 결과 확인
+## 5. 결과 확인과 전달
 
 ```bash
 ls runs/a6000-full/report/          # results.md, summary.csv, *.png
 make analyze RUN=runs/a6000-full    # 분석만 다시 실행
-tar czf a6000-full.tgz runs/a6000-full   # 결과 보관용
+tar czf a6000-full.tgz runs/a6000-full   # 이 파일을 전달 → Technical Report 수치 반영
 ```
 
 각 시나리오 폴더의 파일:
@@ -137,7 +137,7 @@ tar czf a6000-full.tgz runs/a6000-full   # 결과 보관용
 | HF 다운로드가 느리거나 막힘 | `pip install hf_transfer && HF_HUB_ENABLE_HF_TRANSFER=1 bash scripts/download_models.sh` |
 | 실험 중 SSH 끊김 | tmux 재접속 후 `--resume`으로 이어서 실행 |
 
-## 7. GPU 없이 확인하기
+## 7. GPU 없이 확인하기 (리뷰어용)
 
 ```bash
 make mock-up && make mock-bench    # CPU만으로 전체 파이프라인과 장애 주입까지 실행 (수치는 GPU와 무관)
